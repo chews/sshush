@@ -1,0 +1,1044 @@
+// Menu bar item and the main window (Sessions & Activity, Keys, Setup).
+
+import AppKit
+import SwiftUI
+
+@main
+struct SSHushApp: App {
+    @StateObject private var model = AppModel.shared
+    @Environment(\.openWindow) private var openWindow
+
+    init() {
+        PromptPreviews.renderIfRequested()
+        DispatchQueue.main.async { AppModel.shared.start() }
+        // In the Dock and Cmd+Tab only while a normal window is open.
+        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main) { _ in
+            if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        }
+        // SwiftUI doesn't reliably call onDisappear when a Window scene is
+        // closed, so watch AppKit directly: once no normal window is left,
+        // go back to menu-bar-only (out of the Dock and Cmd+Tab).
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            let closing = note.object as? NSWindow
+            DispatchQueue.main.async {
+                let open = NSApp.windows.contains { $0 !== closing && $0.isVisible && $0.canBecomeMain }
+                if !open { NSApp.setActivationPolicy(.accessory) }
+            }
+        }
+    }
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuContent(model: model)
+        } label: {
+            Image(systemName: model.startupError != nil ? "exclamationmark.triangle"
+                  : model.isUnlocked ? "key.horizontal.fill" : "key.horizontal")
+        }
+
+        Window("SSHush", id: "main") {
+            MainWindow(model: model)
+                .frame(minWidth: 720, minHeight: 460)
+        }
+        .defaultSize(width: 820, height: 540)
+    }
+}
+
+/// SwiftUI reuses the closed window, so its onAppear doesn't run again on
+/// reopen: switch to a regular app here, every time. Opens at `pane`
+/// (default: Sessions once you're set up), pointing out `approval` if given.
+@MainActor
+func showMainWindow(_ openWindow: OpenWindowAction, pane: Pane? = nil, approval: UInt64? = nil) {
+    let model = AppModel.shared
+    model.refresh()
+    model.filter = ActivityFilter(session: approval)  // all activity unless a session was picked
+    model.pane = pane ?? model.defaultPane
+    NSApp.setActivationPolicy(.regular)
+    openWindow(id: "main")
+    NSApp.activate(ignoringOtherApps: true)
+    DispatchQueue.main.async {
+        NSApp.windows.first { $0.canBecomeMain && $0.isVisible }?.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct MenuContent: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        if let error = model.startupError {
+            Text("Not running: \(error)").lineLimit(3)
+        } else if model.keys.isEmpty {
+            Text("No keys yet")
+        } else {
+            Text(model.isUnlocked ? "Keys unlocked until you lock the screen" : "Keys locked")
+            sessions
+            Button("Lock All Keys") { model.lockAll() }
+                .keyboardShortcut("l")
+                .disabled(!model.isUnlocked && model.approvals.isEmpty)
+        }
+        if !model.activity.isEmpty {
+            Divider()
+            Section("Recent") {
+                ForEach(model.activity.prefix(5)) { item in
+                    Button("\(item.date.formatted(date: .omitted, time: .shortened))  \(item.text)") {
+                        showMainWindow(openWindow, pane: .sessions)
+                    }
+                    .lineLimit(1)
+                }
+            }
+        }
+        Divider()
+        Button("Open SSHush…") { showMainWindow(openWindow) }
+        .keyboardShortcut(",")
+        Button("Quit SSHush") { NSApp.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+
+    /// Each approved session is a submenu: what it covers, then Show / Revoke.
+    @ViewBuilder
+    private var sessions: some View {
+        Divider()
+        Section(model.approvals.isEmpty ? "No approved sessions" : "Approved sessions (no prompt until they end)") {
+            ForEach(model.approvals) { a in
+                Menu("\(a.whoText) · “\(a.keyName)”") {
+                    Text("Key: \(a.keyName)")
+                    Text("Who: \(a.whoText)")
+                    Text("Repo: \(a.repo ?? "any repo")")
+                    Text("Until: \(untilText(model.expiry(of: a)))")
+                    Text(a.uses == 1 ? "Used once" : "Used \(a.uses) times")
+                    Divider()
+                    Button("Show in SSHush…") { showMainWindow(openWindow, pane: .sessions, approval: a.id) }
+                    Button("Revoke") { model.revoke(a) }
+                }
+            }
+            Button("Manage Sessions…") { showMainWindow(openWindow, pane: .sessions) }
+        }
+    }
+}
+
+/// "the keys lock" / "3:45 PM, or the keys lock"
+func untilText(_ expiry: Date?) -> String {
+    guard let expiry else { return "the keys lock" }
+    return "\(expiry.formatted(date: .omitted, time: .shortened)), or the keys lock"
+}
+
+extension ApprovalInfo {
+    /// "All of Claude" / "Claude Code session" / "Terminal tab"
+    var whoText: String { who == .app ? "All of \(whoLabel)" : whoLabel }
+}
+
+enum Pane: String, CaseIterable, Identifiable {
+    case sessions = "Sessions & Activity", keys = "Keys", setup = "Setup"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .sessions: "lock.open"
+        case .keys: "key.horizontal"
+        case .setup: "wrench.and.screwdriver"
+        }
+    }
+}
+
+struct MainWindow: View {
+    @ObservedObject var model: AppModel
+    @ViewState private var selectedKey: KeyInfo.ID?
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $model.pane) {
+                ForEach(Pane.allCases) { p in
+                    Label(p.rawValue, systemImage: p.icon)
+                        .badge(p == .sessions ? model.approvals.count : 0)
+                        .tag(p)
+                }
+            }
+            .navigationSplitViewColumnWidth(200)
+        } detail: {
+            if let error = model.startupError {
+                ContentUnavailableView("SSHush isn't running", systemImage: "exclamationmark.triangle",
+                                       description: Text(error))
+            } else {
+                switch model.pane {
+                case .sessions: SessionsPane(model: model)
+                case .keys: KeysPane(model: model, selection: $selectedKey)
+                case .setup: SetupPane(model: model)
+                }
+            }
+        }
+        .onAppear { model.refresh() }
+
+    }
+}
+
+// MARK: - Keys
+
+struct KeysPane: View {
+    @ObservedObject var model: AppModel
+    @Binding var selection: KeyInfo.ID?
+
+    var body: some View {
+        HSplitView {
+            VStack(spacing: 0) {
+                List(model.keys, selection: $selection) { key in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(key.name).font(.headline)
+                        Text(key.policy.hosts.isEmpty ? "Any server" : hostSummary(key.policy.hosts))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .tag(key.id)
+                }
+                Divider()
+                HStack {
+                    Button { newKey() } label: { Label("New Key", systemImage: "plus") }
+                        .help("Create a new SSH key in SSHush")
+                    Button { importKey() } label: { Label("Import", systemImage: "square.and.arrow.down") }
+                        .help("Import an existing SSH key file")
+                    Spacer()
+                }
+                .padding(8)
+            }
+            .frame(minWidth: 220, idealWidth: 240, maxWidth: 320)
+
+            Group {
+                if let key = model.keys.first(where: { $0.id == selection }) {
+                    KeyDetail(model: model, key: key).id(key.id)
+                } else if model.keys.isEmpty {
+                    ContentUnavailableView {
+                        Label("No keys yet", systemImage: "key.horizontal")
+                    } description: {
+                        Text("Create a new SSH key, or import one you already use (for example ~/.ssh/id_ed25519). Keys are kept encrypted to this Mac's Secure Enclave and only unlock with Touch ID.")
+                    } actions: {
+                        Button("Create a New Key…") { newKey() }
+                            .buttonStyle(.borderedProminent)
+                        Button("Import Existing Key…") { importKey() }
+                    }
+                } else {
+                    ContentUnavailableView("Select a key", systemImage: "key.horizontal")
+                }
+            }
+            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func newKey() {
+        if let id = model.generateKey() { selection = id }
+    }
+
+    private func importKey() {
+        let panel = NSOpenPanel()
+        panel.title = "Import an SSH private key"
+        panel.showsHiddenFiles = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
+        panel.allowsMultipleSelection = false
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            model.importKey(from: url)
+            selection = model.keys.first(where: { $0.importedFrom == url.path })?.id ?? selection
+        }
+    }
+}
+
+/// Services people commonly add, with where to register an SSH key.
+struct KnownService: Identifiable {
+    let label: String
+    let host: String
+    let keysURL: URL
+    var id: String { host }
+
+    static let all: [KnownService] = [
+        .init(label: "GitHub", host: "github.com", keysURL: URL(string: "https://github.com/settings/ssh/new")!),
+        .init(label: "Cloudflare GitLab", host: "gitlab.cfdata.org",
+              keysURL: URL(string: "https://gitlab.cfdata.org/-/user_settings/ssh_keys")!),
+        .init(label: "GitLab.com", host: "gitlab.com", keysURL: URL(string: "https://gitlab.com/-/user_settings/ssh_keys")!),
+        .init(label: "Bitbucket", host: "bitbucket.org",
+              keysURL: URL(string: "https://bitbucket.org/account/settings/ssh-keys/")!),
+    ]
+
+    static func find(_ host: String) -> KnownService? { all.first { $0.host == host.lowercased() } }
+}
+
+/// "5 minutes ago", or nil for never.
+func ago(_ unix: UInt64?) -> String? {
+    guard let unix else { return nil }
+    let date = Date(timeIntervalSince1970: TimeInterval(unix))
+    if Date().timeIntervalSince(date) < 60 { return "just now" }
+    return date.formatted(.relative(presentation: .named))
+}
+
+func hostSummary(_ hosts: [AssignedHost]) -> String {
+    let names = Array(NSOrderedSet(array: hosts.map(\.name))) as! [String]
+    return names.count <= 2 ? names.joined(separator: ", ") : "\(names[0]) and \(names.count - 1) more"
+}
+
+struct KeyDetail: View {
+    @ObservedObject var model: AppModel
+    let key: KeyInfo
+    @ViewState private var name: String = ""
+    @ViewState private var addingHost = false
+    /// Test results by server name ("git" for the signing test).
+    @ViewState private var tests: [String: TestResult] = [:]
+    @ViewState private var running: Set<String> = []
+    /// Services being added (host key lookup in progress).
+    @ViewState private var adding: Set<String> = []
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Name", text: $name)
+                    .onSubmit { if name != key.name { model.rename(key, to: name) } }
+                LabeledContent("Type", value: key.algorithm)
+                LabeledContent("Fingerprint") {
+                    Text(key.fingerprint).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                }
+                LabeledContent("Origin", value: origin)
+                LabeledContent("Last used", value: ago(key.usage.lastUsed) ?? "Never")
+            }
+
+            Section {
+                Text(key.publicKey)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+                HStack {
+                    Button("Copy") { copy(key.publicKey) }
+                    Spacer()
+                    Button("Reveal .pub File") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: key.publicKeyPath)])
+                    }
+                    .buttonStyle(.link)
+                }
+            } header: {
+                Text("Public key")
+            } footer: {
+                Text("To use it with GitHub, GitLab and others, add the service under Servers below.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section {
+                if key.policy.hosts.isEmpty {
+                    Text("This key can be used with any server.").foregroundStyle(.secondary)
+                }
+                ForEach(serverGroups, id: \.name) { server in
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(KnownService.find(server.name)?.label ?? server.name)
+                            HStack(spacing: 6) {
+                                Text(ago(key.usage.hosts[server.name]).map { "Last used \($0)" } ?? "Not used yet")
+                                if let service = KnownService.find(server.name) {
+                                    Text("·")
+                                    Button("Add key to \(service.label)…") { addToAccount(service) }
+                                        .buttonStyle(.link)
+                                        .help("Copies the public key and opens \(service.label)'s SSH keys page")
+                                }
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
+                            DisclosureGroup(server.fingerprints.count == 1 ? "Host key" : "\(server.fingerprints.count) host keys") {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    if KnownService.find(server.name) != nil {
+                                        Text(server.name)
+                                    }
+                                    ForEach(server.fingerprints, id: \.self) { fp in
+                                        Text(fp).font(.caption.monospaced()).textSelection(.enabled)
+                                    }
+                                }
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .font(.caption)
+                            TestResultView(result: tests[server.name])
+                        }
+                        Spacer()
+                        testButton(server.name) { KeyTests.testServer(server.name, key: key) }
+                        Button(role: .destructive) {
+                            var p = key.policy
+                            p.hosts.removeAll { $0.name == server.name }
+                            model.setPolicy(key, p)
+                        } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .help("Remove \(server.name)")
+                    }
+                }
+                Menu("Add Server") {
+                    ForEach(KnownService.all.filter { s in !serverGroups.contains { $0.name == s.host } }) { service in
+                        Button(service.label) { addKnown(service) }
+                    }
+                    Divider()
+                    Button("Other Server…") { addingHost = true }
+                }
+                .fixedSize()
+                .disabled(!adding.isEmpty)
+                if !adding.isEmpty {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Looking up \(adding.sorted().joined(separator: ", "))'s host keys…")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Servers")
+            } footer: {
+                Text(model.sshEnabled
+                     ? "ssh to these servers uses this key automatically, and the key only signs in to them (checked by the server's host key). Git commit signing isn't affected."
+                     : "If you add servers, this key only signs in to them (checked by the server's host key). Turn on SSH in Setup so ssh uses SSHush for them automatically.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section {
+                if model.gitSigning.keyId == key.id {
+                    Label("Signs your git commits and tags", systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    HStack {
+                        Button("Stop Signing Commits with SSHush") { model.stopSigningCommits() }
+                        Spacer()
+                        testButton("git") { KeyTests.testSigning(key: key) }
+                    }
+                    Text(ago(key.usage.gitSigning).map { "Last signed \($0)" } ?? "No commits signed yet")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TestResultView(result: tests["git"])
+                } else {
+                    Button("Sign My Git Commits with This Key") { model.signCommits(with: key) }
+                    if model.gitSigning.enabled {
+                        Text("Another SSHush key signs your commits now; this switches to this one.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Git commit signing")
+            } footer: {
+                Text("Sets your global git config to sign every commit and tag with this key (previous settings are saved and restored if you stop). Add the public key to GitHub/GitLab as a Signing key so they show “Verified”.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Rules") {
+                Toggle("Allow git commit signing", isOn: binding(\.allowGitSigning))
+                Toggle("Ask every time for AI agents (Claude Code, Codex, …)", isOn: binding(\.aiAgentsAskEveryTime))
+                Toggle("Allow use from forwarded agents (ssh -A)", isOn: binding(\.allowForwarded))
+            }
+
+            Section {
+                HStack {
+                    Button("Export…") { model.export(key) }
+                    Spacer()
+                    Button("Delete Key…", role: .destructive) { model.delete(key) }
+                }
+                if !key.exports.isEmpty {
+                    Text("Exported \(key.exports.count) time\(key.exports.count == 1 ? "" : "s"), most recently \(Date(timeIntervalSince1970: TimeInterval(key.exports.last!.at)).formatted()).")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { name = key.name }
+        .sheet(isPresented: $addingHost) {
+            AddHostSheet { hosts in
+                var p = key.policy
+                let names = Set(hosts.map(\.name))
+                p.hosts.removeAll { names.contains($0.name) }   // re-adding refreshes its host keys
+                p.hosts.append(contentsOf: hosts)
+                model.setPolicy(key, p)
+            }
+        }
+    }
+
+    /// Runs a test off the main thread (it may wait for Touch ID).
+    private func testButton(_ id: String, _ body: @escaping () -> TestResult) -> some View {
+        Group {
+            if running.contains(id) {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("Test") {
+                    running.insert(id)
+                    tests[id] = nil
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let r = body()
+                        DispatchQueue.main.async {
+                            tests[id] = r
+                            running.remove(id)
+                            model.refresh()
+                        }
+                    }
+                }
+                .help(id == "git" ? "Make and verify a test signature" : "Sign in to \(id) with this key now")
+            }
+        }
+    }
+
+    /// One row per server; a server usually has several host keys
+    /// (Ed25519, ECDSA, RSA), any of which it may prove at sign-in.
+    private var serverGroups: [(name: String, fingerprints: [String])] {
+        var groups: [(name: String, fingerprints: [String])] = []
+        for h in key.policy.hosts {
+            if let i = groups.firstIndex(where: { $0.name == h.name }) {
+                groups[i].fingerprints.append(h.hostKeyFingerprint)
+            } else {
+                groups.append((h.name, [h.hostKeyFingerprint]))
+            }
+        }
+        return groups
+    }
+
+    private var origin: String {
+        let created = Date(timeIntervalSince1970: TimeInterval(key.createdAt)).formatted(date: .abbreviated, time: .omitted)
+        if let from = key.importedFrom {
+            return "Imported from \((from as NSString).abbreviatingWithTildeInPath), \(created)"
+        }
+        return key.exports.isEmpty
+            ? "Created in SSHush, \(created). Never exported."
+            : "Created in SSHush, \(created)"
+    }
+
+    private func addToAccount(_ service: KnownService) {
+        copy(key.publicKey)
+        NSWorkspace.shared.open(service.keysURL)
+    }
+
+    /// Pin a known service's host keys and assign it to this key.
+    private func addKnown(_ service: KnownService) {
+        adding.insert(service.host)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = HostKeys.fingerprints(for: service.host)
+            DispatchQueue.main.async {
+                adding.remove(service.host)
+                switch result {
+                case .success(let fps):
+                    var p = key.policy
+                    p.hosts.removeAll { $0.name == service.host }
+                    p.hosts += fps.map { AssignedHost(name: service.host, hostKeyFingerprint: $0) }
+                    model.setPolicy(key, p)
+                case .failure(let e):
+                    Prompts.message(title: "Couldn't add \(service.label)", message: e.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func binding(_ path: WritableKeyPath<KeyPolicy, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { key.policy[keyPath: path] },
+            set: { var p = key.policy; p[keyPath: path] = $0; model.setPolicy(key, p) })
+    }
+}
+
+struct TestResultView: View {
+    let result: TestResult?
+
+    var body: some View {
+        if let result {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(result.summary, systemImage: icon(result.outcome))
+                    .foregroundStyle(color(result.outcome))
+                ForEach(result.details, id: \.self) { line in
+                    Text(line).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+            .font(.caption)
+            .padding(.top, 2)
+        }
+    }
+
+    private func icon(_ o: TestResult.Outcome) -> String {
+        switch o {
+        case .success: "checkmark.circle.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .failure: "xmark.octagon.fill"
+        }
+    }
+
+    private func color(_ o: TestResult.Outcome) -> Color {
+        switch o {
+        case .success: .green
+        case .warning: .orange
+        case .failure: .red
+        }
+    }
+}
+
+/// Looks up a server's host keys (ssh-keyscan) and pins their fingerprints.
+struct AddHostSheet: View {
+    var onAdd: ([AssignedHost]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var hostname = ""
+    @ViewState private var found: [AssignedHost] = []
+    @ViewState private var looking = false
+    @ViewState private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add a server").font(.headline)
+            Text("SSHush fetches the server's host keys now and pins them. Later sign-ins are only allowed if the server proves it holds one of these keys.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField("github.com, or host:port", text: $hostname)
+                    .onSubmit(lookUp)
+                Button("Look Up", action: lookUp).disabled(hostname.isEmpty || looking)
+            }
+            if looking { ProgressView().controlSize(.small) }
+            if let error { Text(error).foregroundStyle(.red).font(.caption) }
+            ForEach(found) { h in
+                Text(h.hostKeyFingerprint).font(.caption.monospaced())
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Add") { onAdd(found); dismiss() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(found.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    private func lookUp() {
+        let input = hostname.trimmingCharacters(in: .whitespaces)
+        guard !input.isEmpty else { return }
+        looking = true; error = nil; found = []
+        DispatchQueue.global().async {
+            let result = HostKeys.fingerprints(for: input)
+            DispatchQueue.main.async {
+                looking = false
+                switch result {
+                case .success(let fps): found = fps.map { AssignedHost(name: input, hostKeyFingerprint: $0) }
+                case .failure(let e): error = e.localizedDescription
+                }
+            }
+        }
+    }
+}
+
+enum HostKeys {
+    /// `SHA256:…` fingerprints of a server's host keys.
+    static func fingerprints(for input: String) -> Result<[String], Error> {
+        var host = input, port: String?
+        let parts = input.split(separator: ":")
+        if parts.count == 2 {  // host:port (bare IPv6 isn't supported here)
+            host = String(parts[0])
+            port = String(parts[1])
+        }
+        var args = ["-T", "5"]
+        if let port { args += ["-p", port] }
+        args.append(host)
+        guard let scan = run("/usr/bin/ssh-keyscan", args), !scan.isEmpty else {
+            return .failure(CoreError(message: "Couldn't reach \(input) or it sent no host keys."))
+        }
+        guard let out = run("/usr/bin/ssh-keygen", ["-l", "-E", "sha256", "-f", "-"], input: scan) else {
+            return .failure(CoreError(message: "Couldn't read the host keys."))
+        }
+        let fps = out.split(separator: "\n").compactMap { line in
+            line.split(separator: " ").first { $0.hasPrefix("SHA256:") }.map(String.init)
+        }
+        return fps.isEmpty ? .failure(CoreError(message: "No host keys found.")) : .success(Array(NSOrderedSet(array: fps)) as! [String])
+    }
+
+    private static func run(_ path: String, _ args: [String], input: String? = nil) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        let inPipe = Pipe()
+        p.standardInput = input == nil ? FileHandle.nullDevice : inPipe
+        do { try p.run() } catch { return nil }
+        if let input {
+            inPipe.fileHandleForWriting.write(Data(input.utf8))
+            try? inPipe.fileHandleForWriting.close()
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return p.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
+    }
+}
+
+// MARK: - Setup
+
+struct SetupPane: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Form {
+            Section {
+                switch model.sshSetup?.include {
+                case .installed:
+                    Label("ssh uses SSHush for the servers you assign to keys", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Button("Stop Using SSHush with SSH") { model.disableSSH() }
+                case .misplaced:
+                    Label("SSHush's Include is in ~/.ssh/config but below a Host or Match line, so it doesn't apply everywhere.",
+                          systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Button("Fix It") { model.enableSSH() }
+                default:
+                    Text("ssh doesn't use SSHush yet.")
+                    Button("Use SSHush with SSH") { model.enableSSH() }
+                        .buttonStyle(.borderedProminent)
+                }
+            } header: {
+                Text("SSH")
+            } footer: {
+                Text("Adds one Include line at the top of ~/.ssh/config, pointing to a file SSHush keeps up to date. When you add a server to a key, ssh to that server uses SSHush and offers only that key. Other servers, agents and your existing config aren't changed.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("Git commit signing") {
+                if let id = model.gitSigning.keyId, let key = model.keys.first(where: { $0.id == id }) {
+                    Label("Commits and tags are signed with “\(key.name)”", systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    Button("Stop Signing Commits with SSHush") { model.stopSigningCommits() }
+                } else {
+                    Text("Not set up. Choose a key in Keys and click “Sign My Git Commits with This Key”.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let setup = model.sshSetup {
+                Section("Generated config (\((setup.managedPath as NSString).abbreviatingWithTildeInPath))") {
+                    Text(setup.managedContents.isEmpty ? "(not written yet)" : setup.managedContents)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let backup = setup.backupPath {
+                        LabeledContent("Original config saved as", value: (backup as NSString).abbreviatingWithTildeInPath)
+                    }
+                }
+            }
+
+            Section {
+                LabeledContent("Agent socket") {
+                    Text((AppModel.socketPath as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                }
+                LabeledContent("This Mac's age recipient") {
+                    Text(model.deviceRecipient.map { "\($0.prefix(24))…" } ?? "—")
+                        .font(.system(.body, design: .monospaced))
+                }
+                Button("Copy Recipient") { model.deviceRecipient.map(copy) }
+            } header: {
+                Text("Details")
+            } footer: {
+                Text("Post-quantum hybrid (ML-KEM-768 + P-256) key held in the Secure Enclave. Anything encrypted to it with age can only be opened on this Mac, with your approval.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { model.refresh() }
+    }
+}
+
+// MARK: - Sessions & Activity
+
+/// What can use keys right now without asking (the unlocked state and each
+/// approved session), sessions that have ended, then the activity log with
+/// filters. Clicking a session filters the log to it; clicking it again, or
+/// "Show All", clears that.
+struct SessionsPane: View {
+    @ObservedObject var model: AppModel
+    @ViewState private var showPast = false
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            List {
+                Section { statusRow }
+
+                Section {
+                    if model.approvals.isEmpty {
+                        Text("None right now. When you approve a request and choose how long to remember it, the app or session you approved appears here.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(model.approvals) { a in
+                        sessionRow(a.id) { ApprovalRow(approval: a, model: model, isSelected: model.filter.session == a.id) }
+                    }
+                } header: {
+                    HStack {
+                        Text("Approved sessions")
+                        Spacer()
+                        if !model.approvals.isEmpty {
+                            Button("Revoke All") { model.revoke(nil) }
+                                .buttonStyle(.link).font(.caption)
+                        }
+                    }
+                } footer: {
+                    Text("These can use the key without asking. Click one to see only its activity. Revoking one makes it ask again; the keys stay unlocked. Locking ends all of them.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                if !model.pastSessions.isEmpty {
+                    Section {
+                        DisclosureGroup(isExpanded: $showPast) {
+                            ForEach(model.pastSessions) { p in
+                                sessionRow(p.id) { PastSessionRow(past: p, isSelected: model.filter.session == p.id) }
+                            }
+                        } label: {
+                            Text("Previous sessions (\(model.pastSessions.count))")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section {
+                    ActivityFilterBar(model: model)
+                    let shown = model.filteredActivity
+                    if shown.isEmpty {
+                        Text(model.activity.isEmpty ? "Signatures and denials since SSHush started appear here."
+                                                    : "Nothing matches these filters.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    ForEach(shown) { ActivityRow(item: $0) }
+                } header: {
+                    HStack {
+                        Text("Activity")
+                        Spacer()
+                        if model.filter.isActive {
+                            Text("\(model.filteredActivity.count) of \(model.activity.count)")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                } footer: {
+                    Text("Since SSHush started. Sessions and activity aren't kept after it quits.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .onAppear {
+                model.refresh()
+                reveal(model.filter.session, proxy)
+            }
+            .onChange(of: model.filter.session) { _, id in withAnimation { reveal(id, proxy) } }
+        }
+    }
+
+    private var statusRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: model.isUnlocked ? "lock.open.fill" : "lock.fill")
+                .font(.title2).foregroundStyle(model.isUnlocked ? .green : .secondary).frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.isUnlocked ? "Keys are unlocked" : "Keys are locked").fontWeight(.medium)
+                Text(model.isUnlocked
+                     ? "Until you lock the screen, sleep or log out (12 hours at most). Each new app or session still asks once."
+                     : "The next request asks for Touch ID.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Lock All Keys") { model.lockAll() }
+                .disabled(!model.isUnlocked && model.approvals.isEmpty)
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// A clickable session row: selects it as the activity filter, or clears it.
+    private func sessionRow<Content: View>(_ id: UInt64, @ViewBuilder _ content: () -> Content) -> some View {
+        let isSelected = model.filter.session == id
+        return content()
+            .id(id)
+            .contentShape(Rectangle())
+            .onTapGesture { model.filter.session = isSelected ? nil : id }
+            .listRowBackground(isSelected ? Color.accentColor.opacity(0.18) : nil)
+            .help(isSelected ? "Click to stop filtering by this session" : "Click to show only this session's activity")
+    }
+
+    private func reveal(_ id: UInt64?, _ proxy: ScrollViewProxy) {
+        guard let id else { return }
+        if model.pastSessions.contains(where: { $0.id == id }) { showPast = true }
+        proxy.scrollTo(id, anchor: .center)
+    }
+}
+
+/// "All activity" by default; a Filter menu adds filters, shown as chips you
+/// can remove one by one, or all at once with Show All.
+struct ActivityFilterBar: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Picker("Key", selection: $model.filter.key) {
+                Text("All keys").tag(String?.none)
+                ForEach(keyNames, id: \.self) { Text($0).tag(Optional($0)) }
+            }
+            .pickerStyle(.menu)
+            .fixedSize()
+
+            Menu {
+                Picker("Session", selection: $model.filter.session) {
+                    Text("Any session").tag(UInt64?.none)
+                    if !model.approvals.isEmpty {
+                        Section("Approved now") {
+                            ForEach(model.approvals) { Text(sessionTitle($0)).tag(Optional($0.id)) }
+                        }
+                    }
+                    if !model.pastSessions.isEmpty {
+                        Section("Ended") {
+                            ForEach(model.pastSessions) { Text("\(sessionTitle($0.approval)) (\($0.reason))").tag(Optional($0.id)) }
+                        }
+                    }
+                }
+                choice("App", "Any app", $model.filter.app, Self.unique(model.activity.compactMap(\.app)))
+                choice("Server", "Any server", $model.filter.host, Self.unique(model.activity.compactMap(\.host)))
+                Picker("Outcome", selection: $model.filter.outcome) {
+                    Text("Any outcome").tag(ActivityItem.Outcome?.none)
+                    ForEach(ActivityItem.Outcome.allCases) { Text($0.label).tag(Optional($0)) }
+                }
+                Picker("Type", selection: $model.filter.kind) {
+                    Text("Any type").tag(ActivityItem.Kind?.none)
+                    ForEach(ActivityItem.Kind.allCases) { Text($0.label).tag(Optional($0)) }
+                }
+            } label: {
+                Label("More Filters", systemImage: "line.3.horizontal.decrease.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if !model.filter.isActive {
+                        Text("Showing all activity").font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let id = model.filter.session {
+                        chip(model.session(id).map(sessionTitle) ?? "Session") { model.filter.session = nil }
+                    }
+                    if let v = model.filter.app { chip(v) { model.filter.app = nil } }
+                    if let v = model.filter.host { chip(v) { model.filter.host = nil } }
+                    if let v = model.filter.outcome { chip(v.label) { model.filter.outcome = nil } }
+                    if let v = model.filter.kind { chip(v.label) { model.filter.kind = nil } }
+                }
+            }
+
+            if model.filter.isActive {
+                Button("Show All") { model.filter = ActivityFilter() }
+                    .buttonStyle(.link)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// Keys you have, plus any seen in the log (e.g. since deleted).
+    private var keyNames: [String] {
+        Self.unique(model.keys.map(\.name) + model.activity.compactMap(\.keyName))
+    }
+
+    private func sessionTitle(_ a: ApprovalInfo) -> String {
+        "\(a.whoText)\(a.repo.map { " · \($0)" } ?? "") · “\(a.keyName)”"
+    }
+
+    private func choice(_ title: String, _ any: String, _ selection: Binding<String?>, _ options: [String]) -> some View {
+        Picker(title, selection: selection) {
+            Text(any).tag(String?.none)
+            ForEach(options, id: \.self) { Text($0).tag(Optional($0)) }
+        }
+        .disabled(options.isEmpty)
+    }
+
+    private func chip(_ text: String, remove: @escaping () -> Void) -> some View {
+        HStack(spacing: 3) {
+            Text(text).lineLimit(1)
+            Button(action: remove) { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .help("Remove this filter")
+        }
+        .font(.caption)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+    }
+
+    static func unique(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.filter { seen.insert($0).inserted }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+}
+
+struct ActivityRow: View {
+    let item: ActivityItem
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(item.date.formatted(date: .omitted, time: .standard))
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            Image(systemName: icon.0).foregroundStyle(icon.1)
+                .help(item.outcome?.label ?? "")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.text)
+                if let source = item.source {
+                    Text(source).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private var icon: (String, Color) {
+        switch item.outcome {
+        case .remembered: ("checkmark.seal", .green)
+        case .asked: ("hand.thumbsup", .blue)
+        case .denied: ("xmark.octagon", .red)
+        case nil: ("lock", .secondary)
+        }
+    }
+}
+
+/// "Claude Code session · org/repo — “CF work laptop” · locked at 3:12 PM · used 4 times"
+struct PastSessionRow: View {
+    let past: PastSession
+    var isSelected = false
+
+    var body: some View {
+        let a = past.approval
+        HStack(spacing: 10) {
+            Image(systemName: a.who == .app ? "app" : "rectangle")
+                .font(.title3).foregroundStyle(.secondary).frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(a.whoText)
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(a.repo ?? "any repo").foregroundStyle(.secondary)
+                }
+                Text("“\(a.keyName)” · \(past.reason) at \(past.ended.formatted(date: .omitted, time: .shortened)) · \(a.uses == 1 ? "used once" : "used \(a.uses) times")")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if isSelected {
+                Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(Color.accentColor)
+                    .help("Activity below shows only this session")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// "All of Claude · any repo — “CF work laptop” · until the keys lock · used 3 times"
+struct ApprovalRow: View {
+    let approval: ApprovalInfo
+    @ObservedObject var model: AppModel
+    var isSelected = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: approval.who == .app ? "app.badge.checkmark" : "rectangle.badge.checkmark")
+                .font(.title3).foregroundStyle(.green).frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(approval.whoText).fontWeight(.medium)
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(approval.repo ?? "any repo").foregroundStyle(approval.repo == nil ? .secondary : .primary)
+                }
+                Text(details).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if isSelected {
+                Label("Filtering activity", systemImage: "line.3.horizontal.decrease.circle.fill")
+                    .labelStyle(.iconOnly).foregroundStyle(Color.accentColor)
+                    .help("Activity below shows only this session")
+            }
+            Button("Revoke") { model.revoke(approval) }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var details: String {
+        var parts = ["“\(approval.keyName)”"]
+        parts.append("until \(untilText(model.expiry(of: approval)))")
+        parts.append(approval.uses == 1 ? "used once" : "used \(approval.uses) times")
+        if approval.uses > 1, let last = ago(approval.lastUsedAt) { parts.append("last \(last)") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+func copy(_ s: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(s, forType: .string)
+}

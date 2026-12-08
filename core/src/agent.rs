@@ -1,0 +1,923 @@
+//! The agent: answers ssh-agent requests using the store, policy and platform.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use signature::Signer;
+use ssh_key::encoding::Encode;
+use ssh_key::{HashAlg, PrivateKey, PublicKey, Signature};
+
+use crate::classify::{self, Operation};
+use crate::hybrid::{DeviceDecapsulator, DeviceIdentity, DevicePublicKey, SharedSecrets};
+use crate::platform::{Approval, ApprovalRequest, CallerInfo, Destination, Event, Grant, Peer, Platform, Who};
+use crate::policy::{self, Decision, DestinationInput, PolicyInput};
+use crate::procinfo;
+use crate::proto::{self, Request};
+use crate::sessionbind::{self, Binding};
+use crate::store::{KeyInfo, Store, StoreError};
+
+/// Per-connection state. ssh opens one agent connection per ssh process.
+pub struct Connection {
+    pub peer: Peer,
+    caller: Option<CallerInfo>,
+    bindings: Vec<Binding>,
+}
+
+impl Connection {
+    pub fn new(peer: Peer) -> Self {
+        Self {
+            peer,
+            caller: None,
+            bindings: vec![],
+        }
+    }
+}
+
+/// No decrypted keys are kept. A signature decrypts the key in hardware,
+/// signs, and drops it (`PrivateKey` zeroizes on drop), so plaintext exists
+/// for milliseconds:
+/// - first use after unlocking: decrypt with the device key (Touch ID), then
+///   re-wrap to the platform's session key and keep only that ciphertext;
+/// - after that: decrypt the session copy (hardware, no prompt).
+///
+/// Locking drops the session copies, and the platform drops the session key.
+#[derive(Default)]
+struct State {
+    /// Remembered approvals ("this app, any repo, until locked", …).
+    approvals: Vec<Approved>,
+    next_id: u64,
+    /// Key id → (session public key it's wrapped to, age ciphertext).
+    wrapped: HashMap<String, (DevicePublicKey, Vec<u8>)>,
+}
+
+/// Lets the session key act as an age identity.
+struct SessionDecapsulator<'a>(&'a dyn Platform);
+
+impl DeviceDecapsulator for SessionDecapsulator<'_> {
+    fn decapsulate(&self, ct_pq: &[u8], ct_t: &[u8], _reason: &str) -> Result<SharedSecrets, String> {
+        self.0.session_decapsulate(ct_pq, ct_t)
+    }
+}
+
+#[derive(Default)]
+pub struct AgentConfig {}
+
+/// At most this many requests wait for a prompt at once (prompts are shown
+/// one at a time); more are denied straight away.
+const MAX_WAITING_PROMPTS: usize = 8;
+/// A caller whose requests were denied this many times within
+/// `DENIAL_WINDOW` gets no more prompts until `COOL_DOWN` has passed. Stops a
+/// script from flooding prompts until one is approved out of habit.
+const MAX_DENIALS: usize = 3;
+const DENIAL_WINDOW: Duration = Duration::from_secs(60);
+const COOL_DOWN: Duration = Duration::from_secs(60);
+
+/// Prompt flood limits (§7.3 of the design).
+#[derive(Default)]
+struct PromptGuard {
+    waiting: usize,
+    /// Caller key → recent denials (newest last).
+    denials: HashMap<String, VecDeque<Instant>>,
+    /// Caller key → no prompts until then.
+    cooling: HashMap<String, Instant>,
+}
+
+impl PromptGuard {
+    /// Throttling key: the app if known, else the session, else the pid.
+    fn key(caller: &CallerInfo) -> String {
+        caller
+            .app_key
+            .clone()
+            .or_else(|| caller.session_id.clone())
+            .unwrap_or_else(|| format!("pid:{}", caller.pid))
+    }
+
+    /// Reserve a prompt slot, or say why not.
+    fn enter(&mut self, key: &str, now: Instant) -> Result<(), String> {
+        self.cooling.retain(|_, until| now < *until);
+        if self.cooling.contains_key(key) {
+            return Err("too many denied requests from this app; not asking again for a minute".into());
+        }
+        if self.waiting >= MAX_WAITING_PROMPTS {
+            return Err("too many requests are already waiting for approval".into());
+        }
+        self.waiting += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self, key: &str, denied: bool, now: Instant) {
+        self.waiting = self.waiting.saturating_sub(1);
+        if !denied {
+            self.denials.remove(key);
+            return;
+        }
+        let list = self.denials.entry(key.to_string()).or_default();
+        list.push_back(now);
+        while list.front().is_some_and(|t| now.duration_since(*t) > DENIAL_WINDOW) {
+            list.pop_front();
+        }
+        if list.len() >= MAX_DENIALS {
+            self.denials.remove(key);
+            self.cooling.insert(key.to_string(), now + COOL_DOWN);
+        }
+    }
+}
+
+pub struct Agent {
+    store: Store,
+    device: DevicePublicKey,
+    platform: Arc<dyn Platform>,
+    #[allow(dead_code)]
+    config: AgentConfig,
+    state: Mutex<State>,
+    prompts: Mutex<PromptGuard>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Status {
+    /// How many remembered approvals are active.
+    pub approved_sessions: usize,
+}
+
+/// A remembered approval.
+#[derive(Debug, Clone)]
+struct Approved {
+    id: u64,
+    key_id: String,
+    key_name: String,
+    who: Who,
+    /// The session id or app key it's for.
+    who_key: String,
+    who_label: String,
+    /// Limited to this repository (its key), if set.
+    repo_key: Option<String>,
+    repo_name: Option<String>,
+    expires: Option<Instant>,
+    created: SystemTime,
+    last_used: SystemTime,
+    uses: u32,
+}
+
+impl Approved {
+    fn live(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|t| now < t)
+    }
+
+    /// Whether this approval covers a request with `key_id` from `caller`.
+    fn covers(&self, key_id: &str, caller: &CallerInfo) -> bool {
+        if self.key_id != key_id {
+            return false;
+        }
+        let who = match self.who {
+            Who::Session => caller.trusted_session_id(),
+            Who::App => caller.trusted_app_key(),
+        };
+        if who != Some(&self.who_key) {
+            return false;
+        }
+        match &self.repo_key {
+            None => true,
+            Some(k) => caller.repo.as_ref().is_some_and(|r| &r.key == k),
+        }
+    }
+}
+
+/// An active approval, for the app's list.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ApprovalInfo {
+    pub id: u64,
+    pub key_id: String,
+    pub key_name: String,
+    pub who: Who,
+    /// "Claude", "Claude Code session", "Terminal tab", …
+    pub who_label: String,
+    /// The session id or app key it matches (`CallerInfo::trusted_session_id`
+    /// / `trusted_app_key`), so the app can tell which activity it covers.
+    pub who_key: String,
+    /// The repository it's limited to; None = any.
+    pub repo: Option<String>,
+    /// That repository's key (`RepoRef::key`).
+    pub repo_key: Option<String>,
+    /// Seconds left; None = until the keys lock.
+    pub expires_in: Option<u64>,
+    /// Unix seconds.
+    pub created_at: u64,
+    pub last_used_at: u64,
+    pub uses: u32,
+}
+
+fn unix(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// How the "who" of a grant is described.
+fn who_label(who: Who, caller: &CallerInfo) -> String {
+    let app = caller.app_name.clone().unwrap_or_else(|| "this app".into());
+    match who {
+        Who::App => app,
+        Who::Session => match (&caller.ai_agent, caller.session_id.as_deref()) {
+            (Some(ai), _) => format!("{ai} session"),
+            (None, Some(s)) if s.starts_with("sid:") => format!("{app} tab"),
+            _ => format!("{app} session"),
+        },
+    }
+}
+
+impl Agent {
+    pub fn new(store: Store, device: DevicePublicKey, platform: Arc<dyn Platform>, config: AgentConfig) -> Self {
+        Self {
+            store,
+            device,
+            platform,
+            config,
+            state: Mutex::new(State::default()),
+            prompts: Mutex::new(PromptGuard::default()),
+        }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn device_identity(&self, reason: impl Into<String>) -> DeviceIdentity<'_> {
+        DeviceIdentity {
+            public: self.device.clone(),
+            decapsulator: self.platform.as_ref(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Forget session approvals (screen lock, sleep, "Lock all"). The
+    /// platform drops its authenticated device session on the Locked event.
+    pub fn lock_all(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.approvals.clear();
+        s.wrapped.clear();
+        drop(s);
+        self.platform.notify(&Event::Locked);
+    }
+
+    pub fn status(&self) -> Status {
+        let s = self.state.lock().unwrap();
+        let now = Instant::now();
+        Status { approved_sessions: s.approvals.iter().filter(|a| a.live(now)).count() }
+    }
+
+    /// Active approvals, newest first.
+    pub fn approvals(&self) -> Vec<ApprovalInfo> {
+        let mut s = self.state.lock().unwrap();
+        let now = Instant::now();
+        s.approvals.retain(|a| a.live(now));
+        s.approvals
+            .iter()
+            .rev()
+            .map(|a| ApprovalInfo {
+                id: a.id,
+                key_id: a.key_id.clone(),
+                key_name: a.key_name.clone(),
+                who: a.who,
+                who_label: a.who_label.clone(),
+                who_key: a.who_key.clone(),
+                repo: a.repo_name.clone(),
+                repo_key: a.repo_key.clone(),
+                expires_in: a.expires.map(|t| t.saturating_duration_since(now).as_secs()),
+                created_at: unix(a.created),
+                last_used_at: unix(a.last_used),
+                uses: a.uses,
+            })
+            .collect()
+    }
+
+    /// Forget one approval (`id`), or all of them (`None`). Unlike locking,
+    /// unlocked keys stay unlocked; the next request just asks again.
+    pub fn revoke(&self, id: Option<u64>) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let before = s.approvals.len();
+        match id {
+            Some(id) => s.approvals.retain(|a| a.id != id),
+            None => s.approvals.clear(),
+        }
+        let changed = s.approvals.len() != before;
+        drop(s);
+        if changed {
+            self.platform.notify(&Event::ApprovalsChanged);
+        }
+        changed
+    }
+
+    /// Remember `grant` for `caller` using key `key_id`. Returns false (and
+    /// remembers nothing) if the caller can't be identified that way.
+    fn remember(&self, grant: Grant, key_id: &str, key_name: &str, caller: &CallerInfo) -> bool {
+        let who_key = match grant.who {
+            Who::Session => caller.trusted_session_id(),
+            Who::App => caller.trusted_app_key(),
+        };
+        let Some(who_key) = who_key.cloned() else { return false };
+        let (repo_key, repo_name) = if grant.this_repo {
+            match &caller.repo {
+                Some(r) => (Some(r.key.clone()), Some(r.name.clone())),
+                None => return false,
+            }
+        } else {
+            (None, None)
+        };
+        let now = SystemTime::now();
+        let mut s = self.state.lock().unwrap();
+        s.next_id += 1;
+        let id = s.next_id;
+        // A new answer for the same who/where replaces the old one.
+        s.approvals.retain(|a| !(a.key_id == key_id && a.who == grant.who && a.who_key == who_key && a.repo_key == repo_key));
+        s.approvals.push(Approved {
+            id,
+            key_id: key_id.to_string(),
+            key_name: key_name.to_string(),
+            who: grant.who,
+            who_key,
+            who_label: who_label(grant.who, caller),
+            repo_key,
+            repo_name,
+            expires: grant.seconds.map(|secs| Instant::now() + Duration::from_secs(secs.max(1))),
+            created: now,
+            last_used: now,
+            uses: 1,
+        });
+        true
+    }
+
+    fn caller(&self, conn: &mut Connection) -> CallerInfo {
+        if conn.caller.is_none() {
+            conn.caller = Some(self.platform.caller_info(conn.peer));
+        }
+        let mut caller = conn.caller.clone().unwrap();
+        // The connection can outlive the process that opened it (or the
+        // process can exec something else and keep the socket), so check on
+        // every request that it's still the process we described.
+        if caller.unverified.is_none() && !procinfo::peer_is_current(&conn.peer) {
+            caller.unverified = Some("the process that connected has exited or changed".into());
+            conn.caller = Some(caller.clone());
+        }
+        caller
+    }
+
+    pub fn handle(&self, conn: &mut Connection, msg: &[u8]) -> Vec<u8> {
+        let request = match Request::parse(msg) {
+            Ok(r) => r,
+            Err(_) => return proto::failure(),
+        };
+        match request {
+            Request::RequestIdentities => self.identities(conn),
+            Request::Sign { key_blob, data, flags: _ } => self.sign(conn, &key_blob, &data),
+            Request::Extension { name, contents } if name == sessionbind::EXTENSION_NAME => {
+                match sessionbind::parse_and_verify(&contents) {
+                    Ok(binding) => {
+                        debug(&format!("session-bind ok: {} forwarded={}", binding.host_key_fingerprint, binding.forwarded));
+                        conn.bindings.push(binding);
+                        proto::success()
+                    }
+                    Err(e) => {
+                        debug(&format!("session-bind rejected: {e}"));
+                        proto::failure()
+                    }
+                }
+            }
+            Request::Extension { .. } | Request::Other(_) => proto::failure(),
+            Request::Management(kind) => {
+                let caller = self.caller(conn);
+                self.platform.notify(&Event::Refused {
+                    request: management_name(kind).into(),
+                    caller,
+                });
+                proto::failure()
+            }
+        }
+    }
+
+    fn identities(&self, conn: &mut Connection) -> Vec<u8> {
+        let Ok(keys) = self.store.list() else {
+            return proto::failure();
+        };
+        let destination = conn.bindings.last().map(|b| b.host_key_fingerprint.clone());
+        let mut answer = vec![];
+        for k in &keys {
+            // When we know the server, only offer keys that may be used for it.
+            // This also keeps ssh under the server's MaxAuthTries.
+            if let Some(fp) = &destination {
+                let hosts = &k.meta.policy.hosts;
+                if !hosts.is_empty() && !hosts.iter().any(|h| &h.host_key_fingerprint == fp) {
+                    continue;
+                }
+            }
+            if let Ok(pk) = PublicKey::from_openssh(&k.public_key) {
+                if let Ok(blob) = pk.key_data().encode_vec() {
+                    answer.push((blob, k.meta.name.clone()));
+                }
+            }
+        }
+        proto::identities_answer(&answer)
+    }
+
+    fn find_key(&self, key_blob: &[u8]) -> Option<KeyInfo> {
+        let keys = self.store.list().ok()?;
+        keys.into_iter().find(|k| {
+            PublicKey::from_openssh(&k.public_key)
+                .ok()
+                .and_then(|pk| pk.key_data().encode_vec().ok())
+                .is_some_and(|blob| blob == key_blob)
+        })
+    }
+
+    fn sign(&self, conn: &mut Connection, key_blob: &[u8], data: &[u8]) -> Vec<u8> {
+        let caller = self.caller(conn);
+        let Some(key) = self.find_key(key_blob) else {
+            return proto::failure();
+        };
+        let operation = classify::classify(data);
+
+        // A login's session id must match a session ssh bound to a verified
+        // host key on this connection; that's how we know the destination.
+        let destination = match &operation {
+            Operation::Auth { session_id, .. } => conn
+                .bindings
+                .iter()
+                .find(|b| &b.session_id == session_id)
+                .map(|b| Destination {
+                    host_key_fingerprint: b.host_key_fingerprint.clone(),
+                    host_name: key
+                        .meta
+                        .policy
+                        .hosts
+                        .iter()
+                        .find(|h| h.host_key_fingerprint == b.host_key_fingerprint)
+                        .map(|h| h.name.clone()),
+                    forwarded: b.forwarded || conn.bindings.iter().any(|x| x.forwarded),
+                }),
+            _ => None,
+        };
+
+        // For host-bound logins, the host key in the signed data must be the
+        // one ssh bound this session to; otherwise refuse.
+        if let (Operation::Auth { session_id, hostbound_key: Some(hk), .. }, Some(_)) = (&operation, &destination) {
+            let bound = conn.bindings.iter().find(|b| &b.session_id == session_id);
+            let matches = bound.is_some_and(|b| b.host_key.key_data().encode_vec().ok().as_deref() == Some(hk.as_slice()));
+            if !matches {
+                debug("deny: host-bound key doesn't match session-bind");
+                self.platform.notify(&Event::Denied {
+                    key_name: Some(key.meta.name.clone()),
+                    reason: "login data names a different server than ssh reported".into(),
+                    caller,
+                });
+                return proto::failure();
+            }
+        }
+
+        // A remembered approval that covers this request, if any.
+        let covering = {
+            let mut s = self.state.lock().unwrap();
+            let now = Instant::now();
+            s.approvals.retain(|a| a.live(now));
+            s.approvals.iter().find(|a| a.covers(&key.meta.id, &caller)).map(|a| a.id)
+        };
+        let session_approved = covering.is_some();
+
+        let decision = policy::decide(&PolicyInput {
+            policy: key.meta.policy.clone(),
+            operation: operation.clone(),
+            destination: destination.as_ref().map(DestinationInput::from),
+            caller: caller.clone(),
+            session_approved,
+        });
+
+        let mut grant: Option<Grant> = None;
+        let prompted = matches!(decision, Decision::Ask);
+        match decision {
+            Decision::Deny(reason) => {
+                debug(&format!("deny: {reason}; op={operation:?} bindings={}", conn.bindings.len()));
+                self.platform.notify(&Event::Denied {
+                    key_name: Some(key.meta.name.clone()),
+                    reason,
+                    caller,
+                });
+                return proto::failure();
+            }
+            Decision::Ask => {
+                let guard_key = PromptGuard::key(&caller);
+                if let Err(reason) = self.prompts.lock().unwrap().enter(&guard_key, Instant::now()) {
+                    debug(&format!("deny without prompting: {reason}"));
+                    self.platform.notify(&Event::Denied {
+                        key_name: Some(key.meta.name.clone()),
+                        reason,
+                        caller,
+                    });
+                    return proto::failure();
+                }
+                let answer = self.platform.approve(&ApprovalRequest {
+                    key_id: key.meta.id.clone(),
+                    key_name: key.meta.name.clone(),
+                    key_fingerprint: key.meta.fingerprint.clone(),
+                    operation: operation.clone(),
+                    destination: destination.clone(),
+                    caller: caller.clone(),
+                });
+                self.prompts.lock().unwrap().leave(&guard_key, answer == Approval::Deny, Instant::now());
+                match answer {
+                    Approval::Deny => {
+                        self.platform.notify(&Event::Denied {
+                            key_name: Some(key.meta.name.clone()),
+                            reason: "denied by you".into(),
+                            caller,
+                        });
+                        return proto::failure();
+                    }
+                    Approval::Unavailable => {
+                        self.platform.notify(&Event::Denied {
+                            key_name: Some(key.meta.name.clone()),
+                            reason: "couldn't ask: the screen is locked or you're not at this Mac".into(),
+                            caller,
+                        });
+                        return proto::failure();
+                    }
+                    Approval::Remember(g) => grant = Some(g),
+                    Approval::Once => {}
+                }
+            }
+            Decision::Allow => {}
+        }
+
+        let reason = format!(
+            "use your SSH key “{}”{}",
+            key.meta.name,
+            describe_for_prompt(&operation, destination.as_ref())
+        );
+        let signature = match self.with_key(&key.meta.id, &reason, |k| k.try_sign(data)) {
+            Ok(Ok(sig)) => sig,
+            _ => {
+                self.platform.notify(&Event::Denied {
+                    key_name: Some(key.meta.name.clone()),
+                    reason: "couldn't unlock the key".into(),
+                    caller,
+                });
+                return proto::failure();
+            }
+        };
+        let blob = match Signature::encode_vec(&signature) {
+            Ok(b) => b,
+            Err(_) => return proto::failure(),
+        };
+        // Only remember the approval once the key actually unlocked and signed,
+        // so a cancelled Touch ID prompt doesn't leave the session approved.
+        if let Some(g) = grant {
+            if self.remember(g, &key.meta.id, &key.meta.name, &caller) {
+                self.platform.notify(&Event::ApprovalsChanged);
+            }
+        } else if let Some(id) = covering {
+            let mut s = self.state.lock().unwrap();
+            if let Some(a) = s.approvals.iter_mut().find(|a| a.id == id) {
+                a.last_used = SystemTime::now();
+                a.uses += 1;
+            }
+        }
+        let host = destination.as_ref().and_then(|d| d.host_name.as_deref());
+        let git = matches!(&operation, Operation::Sshsig { namespace } if namespace == "git");
+        if let Err(e) = self.store.record_use(&key.meta.id, host, git) {
+            debug(&format!("couldn't record usage: {e}"));
+        }
+        self.platform.notify(&Event::Signed {
+            key_name: key.meta.name.clone(),
+            operation,
+            destination,
+            caller,
+            prompted,
+        });
+        proto::sign_response(&blob)
+    }
+
+    /// Decrypt in hardware, use, drop. See [`State`].
+    fn with_key<T>(&self, id: &str, reason: &str, f: impl FnOnce(&PrivateKey) -> T) -> Result<T, StoreError> {
+        let session_pk = self.platform.session_public_key();
+
+        if let Some(spk) = &session_pk {
+            let wrapped = {
+                let s = self.state.lock().unwrap();
+                s.wrapped.get(id).filter(|(pk, _)| pk == spk).map(|(_, ct)| ct.clone())
+            };
+            if let Some(ct) = wrapped {
+                let identity = DeviceIdentity {
+                    public: spk.clone(),
+                    decapsulator: &SessionDecapsulator(self.platform.as_ref()),
+                    reason: String::new(),
+                };
+                match age::decrypt(&identity, &ct) {
+                    Ok(plain) => {
+                        let plain = zeroize::Zeroizing::new(plain);
+                        if let Ok(key) = std::str::from_utf8(&plain).map_err(|_| ()).and_then(|pem| {
+                            PrivateKey::from_openssh(pem).map_err(|_| ())
+                        }) {
+                            return Ok(f(&key)); // key zeroized on drop
+                        }
+                    }
+                    Err(e) => debug(&format!("session copy unusable ({e}); unlocking again")),
+                }
+                self.state.lock().unwrap().wrapped.remove(id);
+            }
+        }
+
+        // Device key: this is the Touch ID unlock.
+        let key = self.store.unlock(id, &self.device_identity(reason))?;
+        let out = f(&key);
+        if let Some(spk) = session_pk {
+            let pem = key.to_openssh(ssh_key::LineEnding::LF);
+            if let Ok(pem) = pem {
+                match crate::hybrid::encrypt_to_device(&spk, pem.as_bytes()) {
+                    Ok(ct) => {
+                        self.state.lock().unwrap().wrapped.insert(id.to_string(), (spk, ct));
+                    }
+                    Err(e) => debug(&format!("couldn't wrap to session key: {e}")),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fingerprint helper for callers that only have a public key.
+    pub fn fingerprint(pk: &PublicKey) -> String {
+        pk.fingerprint(HashAlg::Sha256).to_string()
+    }
+}
+
+pub(crate) fn debug(msg: &str) {
+    if std::env::var_os("SSHUSH_DEBUG").is_some() {
+        eprintln!("[sshush] {msg}");
+    }
+}
+
+fn describe_for_prompt(op: &Operation, dest: Option<&Destination>) -> String {
+    match (op, dest) {
+        (Operation::Auth { .. }, Some(d)) => match &d.host_name {
+            Some(name) => format!(" to log in to {name}"),
+            None => format!(" to log in to a server ({})", d.host_key_fingerprint),
+        },
+        (Operation::Auth { .. }, None) => " to log in to a server".into(),
+        (Operation::Sshsig { namespace }, _) if namespace == "git" => " to sign a git commit".into(),
+        (Operation::Sshsig { namespace }, _) => format!(" to sign data ({namespace})"),
+        (Operation::Unknown, _) => " to sign data".into(),
+    }
+}
+
+fn management_name(kind: u8) -> &'static str {
+    match kind {
+        proto::SSH_AGENTC_ADD_IDENTITY | proto::SSH_AGENTC_ADD_ID_CONSTRAINED => "add a key",
+        proto::SSH_AGENTC_REMOVE_IDENTITY => "remove a key",
+        proto::SSH_AGENTC_REMOVE_ALL_IDENTITIES => "remove all keys",
+        proto::SSH_AGENTC_LOCK | proto::SSH_AGENTC_UNLOCK => "lock the agent with a password",
+        _ => "manage smartcard keys",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hybrid::software::SoftwareDevice;
+    use crate::softplatform::{ApproveMode, SoftPlatform};
+    use crate::wire::Writer;
+
+    fn sign_request(blob: &[u8]) -> Vec<u8> {
+        let mut data = Writer::new();
+        data.raw(b"SSHSIG").string(b"git").string(b"").string(b"sha512").string(&[7u8; 64]);
+        let data = data.into_inner();
+        let mut w = Writer::new();
+        w.u8(13).string(blob).string(&data).u32(0);
+        w.into_inner()
+    }
+
+    fn approvals(p: &SoftPlatform) -> usize {
+        p.log.lock().unwrap().iter().filter(|l| l.starts_with("approve")).count()
+    }
+
+    #[test]
+    fn timed_session_approval_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let info = store.generate("k", "").unwrap();
+        let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
+
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowFor(1)));
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+        assert_eq!(approvals(&platform), 1, "second request is covered by the approval");
+        let prompted: Vec<bool> = platform.log.lock().unwrap().iter()
+            .filter(|l| l.contains(r#""event":"signed""#))
+            .map(|l| l.contains(r#""prompted":true"#))
+            .collect();
+        assert_eq!(prompted, [true, false], "the first signature was asked for, the second remembered");
+
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+        assert_eq!(approvals(&platform), 2, "asks again once the approval expires");
+
+        agent.lock_all();
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+        assert_eq!(approvals(&platform), 3, "locking forgets approvals");
+    }
+
+    #[test]
+    fn unlocks_once_then_uses_the_session_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let info = store.generate("k", "").unwrap();
+        let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
+        let platform = Arc::new(SoftPlatform::new(
+            SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(),
+            ApproveMode::AllowForSession,
+        ));
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        let unlocks = |p: &SoftPlatform| p.log.lock().unwrap().iter().filter(|l| l.starts_with("unlock:")).count();
+
+        for _ in 0..3 {
+            assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+        }
+        assert_eq!(unlocks(&platform), 1, "device key used once; then the session copy");
+
+        agent.lock_all();
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+        assert_eq!(unlocks(&platform), 2, "locking drops the session copy");
+    }
+
+    fn caller(session: &str, app: &str, repo: Option<&str>) -> CallerInfo {
+        CallerInfo {
+            pid: 1,
+            session_id: Some(session.into()),
+            ai_agent: session.starts_with("ai:").then(|| "Claude Code".to_string()),
+            app_name: Some("Claude".into()),
+            app_key: Some(app.into()),
+            repo: repo.map(|k| crate::repo::RepoRef { key: k.into(), name: k.into(), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    fn approved(who: Who, who_key: &str, repo: Option<&str>) -> Approved {
+        Approved {
+            id: 1,
+            key_id: "k".into(),
+            key_name: "k".into(),
+            who,
+            who_key: who_key.into(),
+            who_label: String::new(),
+            repo_key: repo.map(str::to_string),
+            repo_name: None,
+            expires: None,
+            created: SystemTime::now(),
+            last_used: SystemTime::now(),
+            uses: 0,
+        }
+    }
+
+    #[test]
+    fn app_approval_covers_every_session_of_that_app() {
+        let a = approved(Who::App, "dr:claude", None);
+        assert!(a.covers("k", &caller("ai:Claude Code:1", "dr:claude", None)));
+        assert!(a.covers("k", &caller("ai:Claude Code:2", "dr:claude", Some("github.com/x/y"))));
+        assert!(!a.covers("k", &caller("sid:5", "dr:terminal", None)), "other app");
+        assert!(!a.covers("other-key", &caller("ai:Claude Code:1", "dr:claude", None)), "other key");
+    }
+
+    #[test]
+    fn session_approval_covers_only_that_session() {
+        let a = approved(Who::Session, "ai:Claude Code:1", None);
+        assert!(a.covers("k", &caller("ai:Claude Code:1", "dr:claude", None)));
+        assert!(!a.covers("k", &caller("ai:Claude Code:2", "dr:claude", None)));
+    }
+
+    #[test]
+    fn repo_approval_covers_only_that_repo() {
+        let a = approved(Who::App, "dr:claude", Some("github.com/org/a"));
+        assert!(a.covers("k", &caller("s", "dr:claude", Some("github.com/org/a"))));
+        assert!(!a.covers("k", &caller("s", "dr:claude", Some("github.com/org/b"))));
+        assert!(!a.covers("k", &caller("s", "dr:claude", None)), "no repo isn't any repo");
+    }
+
+    #[test]
+    fn untrusted_callers_get_nothing() {
+        let app = approved(Who::App, "dr:tmux", None);
+        let session = approved(Who::Session, "sid:9", None);
+
+        // Detached (tmux, background jobs): whole-app approvals only.
+        let mut detached = caller("sid:9", "dr:tmux", None);
+        detached.detached = true;
+        assert!(app.covers("k", &detached));
+        assert!(!session.covers("k", &detached));
+
+        // Relayed from a VM or container: nothing.
+        let mut vm = caller("sid:9", "dr:tmux", None);
+        vm.vm = Some("Docker Desktop".into());
+        assert!(!app.covers("k", &vm));
+        assert!(!session.covers("k", &vm));
+
+        // Unverified: nothing.
+        let mut unverified = caller("sid:9", "dr:tmux", None);
+        unverified.unverified = Some("changed".into());
+        assert!(!app.covers("k", &unverified));
+        assert!(!session.covers("k", &unverified));
+    }
+
+    #[test]
+    fn repeated_denials_cool_down_the_caller() {
+        let mut g = PromptGuard::default();
+        let t = Instant::now();
+        for i in 0..MAX_DENIALS {
+            assert!(g.enter("app", t).is_ok(), "prompt {i}");
+            g.leave("app", true, t);
+        }
+        assert!(g.enter("app", t).is_err(), "cooling down after repeated denials");
+        assert!(g.enter("other", t).is_ok(), "other apps still get prompts");
+        g.leave("other", false, t);
+        assert!(g.enter("app", t + COOL_DOWN + Duration::from_secs(1)).is_ok(), "cool-down ends");
+    }
+
+    #[test]
+    fn approval_resets_denials_and_old_denials_expire() {
+        let mut g = PromptGuard::default();
+        let t = Instant::now();
+        for _ in 0..MAX_DENIALS - 1 {
+            g.enter("app", t).unwrap();
+            g.leave("app", true, t);
+        }
+        g.enter("app", t).unwrap();
+        g.leave("app", false, t);
+        g.enter("app", t).unwrap();
+        g.leave("app", true, t);
+        assert!(g.enter("app", t).is_ok(), "the approval reset the count");
+        g.leave("app", true, t + DENIAL_WINDOW * 2);
+        assert!(g.enter("app", t + DENIAL_WINDOW * 2).is_ok(), "older denials fell out of the window");
+    }
+
+    #[test]
+    fn waiting_prompts_are_capped() {
+        let mut g = PromptGuard::default();
+        let t = Instant::now();
+        for i in 0..MAX_WAITING_PROMPTS {
+            assert!(g.enter(&format!("app{i}"), t).is_ok());
+        }
+        assert!(g.enter("one-more", t).is_err());
+        g.leave("app0", false, t);
+        assert!(g.enter("one-more", t).is_ok());
+    }
+
+    #[test]
+    fn denied_requests_stop_prompting_after_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let info = store.generate("k", "").unwrap();
+        let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::Deny));
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        for _ in 0..MAX_DENIALS + 2 {
+            assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+        }
+        assert_eq!(approvals(&platform), MAX_DENIALS, "no prompts during the cool-down");
+    }
+
+    #[test]
+    fn remembers_and_revokes_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::Deny));
+        let agent = Agent::new(store, device.public_key(), platform, AgentConfig::default());
+
+        let c = caller("ai:Claude Code:1", "dr:claude", Some("github.com/org/a"));
+        let grant = |who, this_repo| Grant { who, this_repo, seconds: None };
+        assert!(agent.remember(grant(Who::App, true), "k", "Key", &c));
+        assert!(agent.remember(grant(Who::Session, false), "k", "Key", &c));
+        // Same who/where again replaces rather than duplicates.
+        assert!(agent.remember(grant(Who::App, true), "k", "Key", &c));
+        let list = agent.approvals();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.iter().find(|a| a.who == Who::App).unwrap().repo.as_deref(), Some("github.com/org/a"));
+        assert_eq!(list.iter().find(|a| a.who == Who::Session).unwrap().who_label, "Claude Code session");
+        // What each one matches on, so the app can filter activity by it.
+        let app = list.iter().find(|a| a.who == Who::App).unwrap();
+        assert_eq!(app.who_key, "dr:claude");
+        assert_eq!(app.repo_key.as_deref(), Some("github.com/org/a"));
+        let session = list.iter().find(|a| a.who == Who::Session).unwrap();
+        assert_eq!(session.who_key, "ai:Claude Code:1");
+        assert_eq!(session.repo_key, None);
+
+        // Can't remember "this repo" without a repo.
+        assert!(!agent.remember(grant(Who::App, true), "k", "Key", &caller("s", "dr:x", None)));
+
+        assert!(agent.revoke(Some(list[0].id)));
+        assert_eq!(agent.approvals().len(), 1);
+        assert!(agent.revoke(None));
+        assert!(agent.approvals().is_empty());
+    }
+}

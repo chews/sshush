@@ -1,0 +1,58 @@
+---
+interface Props {
+  title?: string;
+  description?: string;
+}
+const {
+  title = 'SSHush — a policy-aware SSH agent',
+  description = 'An SSH agent for macOS with Secure Enclave–protected keys, Touch ID approval, and per-app session policy.',
+} = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site);
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={canonical} />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+  </head>
+  <body>
+    <nav class="site-nav">
+      <a href="/" class="brand"><span>$</span> sshush</a>
+      <a href="/compare" aria-current={Astro.url.pathname.startsWith('/compare') ? 'page' : undefined}>Compare</a>
+    </nav>
+    <slot />
+  </body>
+</html>
+
+<style is:global>
+  :root {
+    --bg: #0d0f12;
+    --fg: #d9dee6;
+    --muted: #8a93a3;
+    --accent: #7ee0b5;
+    --line: #232831;
+    --mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+    --sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color: var(--fg); font-family: var(--sans); line-height: 1.6; }
+  body { margin: 0; }
+  a { color: var(--accent); }
+  .site-nav {
+    max-width: 960px; margin: 0 auto; padding: 1.25rem 1.5rem 0;
+    display: flex; gap: 1.5rem; align-items: baseline; font-family: var(--mono); font-size: 0.9rem;
+  }
+  .site-nav a { color: var(--muted); text-decoration: none; }
+  .site-nav a:hover, .site-nav a[aria-current] { color: var(--fg); }
+  .site-nav .brand { color: var(--fg); font-weight: 600; margin-right: auto; }
+  .site-nav .brand span { color: var(--accent); }
+  code { font-family: var(--mono); font-size: 0.92em; }
+</style>

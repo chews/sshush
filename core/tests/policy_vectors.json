@@ -1,0 +1,156 @@
+[
+  {
+    "name": "unrestricted key, new session: ask",
+    "input": {
+      "policy": {},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:aaa", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "tty:/dev/ttys001", "chain": []},
+      "session_approved": false
+    },
+    "expected": {"decision": "ask"}
+  },
+  {
+    "name": "unrestricted key, approved session: allow",
+    "input": {
+      "policy": {},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:aaa", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "tty:/dev/ttys001", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "allow"}
+  },
+  {
+    "name": "unverified caller always asks, even if marked approved",
+    "input": {
+      "policy": {},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": null,
+      "caller": {"pid": 1, "session_id": "s", "chain": [], "unverified": "the process that connected has exited or changed"},
+      "session_approved": true
+    },
+    "expected": {"decision": "ask"}
+  },
+  {
+    "name": "forwarded request denied by default",
+    "input": {
+      "policy": {},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:aaa", "forwarded": true},
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "forwarded requests are not allowed for this key"}
+  },
+  {
+    "name": "host-restricted key, assigned host, approved: allow",
+    "input": {
+      "policy": {"hosts": [{"name": "gitlab.cfdata.org", "host_key_fingerprint": "SHA256:gitlab"}]},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:gitlab", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "allow"}
+  },
+  {
+    "name": "host-restricted key, other host: deny",
+    "input": {
+      "policy": {"hosts": [{"name": "gitlab.cfdata.org", "host_key_fingerprint": "SHA256:gitlab"}]},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:evil", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "this key isn't assigned to this server"}
+  },
+  {
+    "name": "host-restricted key, login without session-bind: deny",
+    "input": {
+      "policy": {"hosts": [{"name": "gitlab.cfdata.org", "host_key_fingerprint": "SHA256:gitlab"}]},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": null,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "can't verify which server this login is for"}
+  },
+  {
+    "name": "host-restricted key still signs git commits",
+    "input": {
+      "policy": {"hosts": [{"name": "gitlab.cfdata.org", "host_key_fingerprint": "SHA256:gitlab"}]},
+      "operation": {"kind": "sshsig", "namespace": "git"},
+      "destination": null,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": false
+    },
+    "expected": {"decision": "ask"}
+  },
+  {
+    "name": "host-restricted key refuses other SSHSIG namespaces",
+    "input": {
+      "policy": {"hosts": [{"name": "gitlab.cfdata.org", "host_key_fingerprint": "SHA256:gitlab"}]},
+      "operation": {"kind": "sshsig", "namespace": "file"},
+      "destination": null,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "this key is restricted to specific hosts"}
+  },
+  {
+    "name": "git signing can be turned off",
+    "input": {
+      "policy": {"allow_git_signing": false},
+      "operation": {"kind": "sshsig", "namespace": "git"},
+      "destination": null,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "commit signing is turned off for this key"}
+  },
+  {
+    "name": "AI agent session: approved session is remembered by default",
+    "input": {
+      "policy": {},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:aaa", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "ai:claude:1234", "chain": ["ssh", "git", "claude"], "ai_agent": "Claude Code"},
+      "session_approved": true
+    },
+    "expected": {"decision": "allow"}
+  },
+  {
+    "name": "AI agent session: ask every time when configured",
+    "input": {
+      "policy": {"ai_agents_ask_every_time": true},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:aaa", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "ai:claude:1234", "chain": ["ssh", "git", "claude"], "ai_agent": "Claude Code"},
+      "session_approved": true
+    },
+    "expected": {"decision": "ask"}
+  },
+  {
+    "name": "ask-every-time setting doesn't affect non-AI callers",
+    "input": {
+      "policy": {"ai_agents_ask_every_time": true},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:aaa", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "tty:/dev/ttys001", "chain": ["ssh", "git", "zsh"]},
+      "session_approved": true
+    },
+    "expected": {"decision": "allow"}
+  },
+  {
+    "name": "caller inside a VM or container always asks, even if marked approved",
+    "input": {
+      "policy": {},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:aaa", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "s", "chain": ["com.docker.backend"], "vm": "Docker Desktop"},
+      "session_approved": true
+    },
+    "expected": {"decision": "ask"}
+  }
+]

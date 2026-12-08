@@ -1,0 +1,12 @@
+{
+  "name": "sshush-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.4.2",
+  "scripts": {
+    "dev:website": "pnpm --filter @sshush/website dev",
+    "build:website": "pnpm --filter @sshush/website build",
+    "deploy:website": "pnpm --filter @sshush/website deploy",
+    "build:app": "scripts/build-app.sh"
+  }
+}

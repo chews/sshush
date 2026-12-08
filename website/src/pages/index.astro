@@ -1,0 +1,103 @@
+---
+import Base from '../layouts/Base.astro';
+
+const features = [
+  {
+    title: 'Hardware-gated keys',
+    body: 'Keys are encrypted at rest and only unwrapped through the Secure Enclave. No plain key files for any process to read.',
+  },
+  {
+    title: 'Approve per session, not per signature',
+    body: 'One Touch ID prompt unlocks a key for an app or terminal session, so git and ssh stay fast without a prompt on every push.',
+  },
+  {
+    title: 'Caller-aware policy',
+    body: 'Decisions look at who is really asking: the app, the process chain, the destination host and the kind of operation.',
+  },
+  {
+    title: 'Works with any Git host',
+    body: 'Standard ssh-agent protocol and ordinary Ed25519 keys. Authentication and SSHSIG commit signing, with no server-side setup.',
+  },
+  {
+    title: 'Post-quantum where it counts',
+    body: 'Everything SSHush encrypts or exchanges uses hybrid post-quantum schemes, with the Secure Enclave holding the ML-KEM half.',
+  },
+  {
+    title: 'Native menu bar app',
+    body: 'Lock state, recent requests, approval prompts and per-key settings, right in the macOS menu bar.',
+  },
+];
+---
+<Base>
+  <main>
+    <header class="hero">
+      <p class="tag">macOS · early development</p>
+      <h1><span class="prompt">$</span> sshu.sh</h1>
+      <p class="lede">
+        A policy-aware SSH agent. Hardware-protected keys, Touch&nbsp;ID approval,
+        and rules that know which app is asking.
+      </p>
+      <pre class="term"><code><span class="c"># point ssh and git at the agent</span>
+export SSH_AUTH_SOCK=~/.sshush/agent.sock
+
+git push
+<span class="ok">✓ approved via Touch ID</span> <span class="c">· Terminal · github.com · session</span></code></pre>
+    </header>
+
+    <section class="features">
+      {features.map((f) => (
+        <article>
+          <h2>{f.title}</h2>
+          <p>{f.body}</p>
+        </article>
+      ))}
+    </section>
+
+    <section class="compare">
+      <h2>Why not Secretive, the macOS Keychain or 1Password?</h2>
+      <p>
+        Secure Enclave–only agents prompt on every signature and lock you into P-256.
+        1Password approves once per app, but keeps keys in its cloud vault and has no custom
+        rules for who can use them. SSHush gives you hardware-protected keys and approval
+        once per session, plus rules about which callers get access. It uses ordinary
+        Ed25519 keys that work with every SSH client and Git host, and runs alongside
+        whatever agent you already have.
+      </p>
+      <a href="/compare">See the full comparison →</a>
+    </section>
+
+    <footer>
+      <p>SSHush is a work in progress. Not yet available for download.</p>
+    </footer>
+  </main>
+</Base>
+
+<style>
+  main { max-width: 960px; margin: 0 auto; padding: 3rem 1.5rem; }
+  .hero { margin-bottom: 4rem; }
+  .tag {
+    font-family: var(--mono); font-size: 0.8rem; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.08em; margin: 0 0 1rem;
+  }
+  h1 { font-family: var(--mono); font-size: clamp(2.5rem, 8vw, 4.5rem); margin: 0; line-height: 1.1; }
+  .prompt { color: var(--accent); }
+  .lede { font-size: 1.25rem; color: var(--muted); max-width: 36rem; margin: 1.25rem 0 2rem; }
+  .term {
+    background: #08090b; border: 1px solid var(--line); border-radius: 8px;
+    padding: 1.25rem 1.5rem; overflow-x: auto; margin: 0; font-size: 0.95rem;
+  }
+  .term .c { color: var(--muted); }
+  .term .ok { color: var(--accent); }
+  .features {
+    display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line);
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  }
+  .features article { background: var(--bg); padding: 1.5rem; }
+  .features h2 { font-size: 1rem; margin: 0 0 0.5rem; }
+  .features p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+  .compare { margin-top: 4rem; max-width: 44rem; }
+  .compare h2 { font-size: 1.35rem; margin: 0 0 0.75rem; }
+  .compare p { color: var(--muted); margin: 0 0 1rem; }
+  .compare a { font-family: var(--mono); text-decoration: none; }
+  footer { margin-top: 3rem; color: var(--muted); font-size: 0.9rem; font-family: var(--mono); }
+</style>

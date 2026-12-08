@@ -1,0 +1,97 @@
+---
+import Base from '../layouts/Base.astro';
+import { tools, rows, lastReviewed } from '../data/comparison';
+
+const icons = { yes: '●', partial: '◐', no: '○', planned: '◌' } as const;
+---
+<Base
+  title="SSHush vs Secretive, macOS Keychain and 1Password"
+  description="How SSHush compares to Secretive, native macOS Secure Enclave keys and the 1Password SSH agent."
+>
+  <main>
+    <header>
+      <h1>How SSHush compares</h1>
+      <p class="lede">
+        Hardware-only agents keep keys safe but prompt on every signature.
+        1Password gets the approval flow right but puts keys in a cloud vault
+        with no custom rules for who can use them. SSHush aims for both: hardware-protected
+        keys, approval once per session, and rules about which callers get access.
+      </p>
+    </header>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col"><span class="sr-only">Feature</span></th>
+            {tools.map((t) => (
+              <th scope="col" class={t.id === 'sshush' ? 'ours' : undefined}>
+                {'href' in t ? <a href={t.href}>{t.name}</a> : t.name}
+                {'note' in t && <small>{t.note}</small>}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr>
+              <th scope="row">{row.label}</th>
+              {tools.map((t) => {
+                const c = row.cells[t.id];
+                return (
+                  <td class:list={[c.level, t.id === 'sshush' && 'ours']}>
+                    <span class="icon" aria-hidden="true">{icons[c.level]}</span>
+                    {c.text}
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <p class="legend">
+      <span class="yes">● good</span>
+      <span class="partial">◐ partial</span>
+      <span class="no">○ missing</span>
+      <span class="planned">◌ planned</span>
+    </p>
+
+    <p class="coexist">
+      Already using one of these? SSHush runs alongside it: it only takes over the hosts
+      you assign to it and leaves the rest of your SSH config alone.
+    </p>
+
+    <p class="fine">
+      Based on our understanding of each tool as of {lastReviewed}. Spotted something wrong? Let us know.
+    </p>
+  </main>
+</Base>
+
+<style>
+  main { max-width: 960px; margin: 0 auto; padding: 3rem 1.5rem; }
+  h1 { font-size: clamp(2rem, 5vw, 3rem); margin: 0 0 1rem; line-height: 1.15; }
+  .lede { color: var(--muted); font-size: 1.15rem; max-width: 44rem; margin: 0 0 2.5rem; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; min-width: 760px; font-size: 0.92rem; }
+  th, td { padding: 0.85rem 1rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+  tbody tr:last-child > * { border-bottom: 0; }
+  thead th { font-size: 1rem; white-space: nowrap; }
+  thead th a { color: var(--fg); text-decoration: none; }
+  thead th a:hover { text-decoration: underline; }
+  thead small { display: block; font-weight: 400; color: var(--muted); font-size: 0.75rem; }
+  tbody th { font-weight: 500; color: var(--fg); width: 16%; }
+  td { color: var(--muted); }
+  .ours { background: rgba(126, 224, 181, 0.05); }
+  thead .ours { color: var(--accent); }
+  td.ours { color: var(--fg); }
+  .icon { display: inline-block; width: 1.25em; }
+  .yes .icon, .legend .yes { color: var(--accent); }
+  .partial .icon, .legend .partial { color: #e0c97e; }
+  .no .icon, .legend .no { color: #e08a7e; }
+  .planned .icon, .legend .planned { color: #8ab4f8; }
+  .legend { display: flex; gap: 1.25rem; font-size: 0.85rem; color: var(--muted); margin: 0.75rem 0 0; }
+  .coexist { margin-top: 3rem; max-width: 44rem; color: var(--muted); }
+  .fine { margin-top: 3rem; font-size: 0.85rem; color: var(--muted); font-family: var(--mono); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>

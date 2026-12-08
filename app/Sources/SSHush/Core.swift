@@ -1,0 +1,424 @@
+// Swift wrapper around the Rust core's C ABI (core/include/sshush.h).
+
+import CSSHush
+import Foundation
+
+struct CoreError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+// MARK: - Types mirrored from the core (snake_case JSON)
+
+struct AssignedHost: Codable, Hashable, Identifiable {
+    var name: String
+    var hostKeyFingerprint: String
+    var id: String { hostKeyFingerprint + name }
+}
+
+struct KeyPolicy: Codable, Equatable {
+    var hosts: [AssignedHost] = []
+    var allowForwarded = false
+    var aiAgentsAskEveryTime = false
+    var allowGitSigning = true
+}
+
+struct ExportRecord: Codable, Hashable {
+    var at: UInt64
+    var format: String
+}
+
+struct KeyInfo: Codable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var algorithm: String
+    var fingerprint: String
+    var comment: String
+    var createdAt: UInt64
+    var importedFrom: String?
+    var policy: KeyPolicy
+    var exports: [ExportRecord]
+    var publicKey: String
+    var publicKeyPath: String
+    var usage: KeyUsage
+
+    struct KeyUsage: Codable, Hashable {
+        var lastUsed: UInt64?
+        var hosts: [String: UInt64]
+        var gitSigning: UInt64?
+    }
+
+    static func == (a: KeyInfo, b: KeyInfo) -> Bool {
+        a.id == b.id && a.name == b.name && a.policy == b.policy && a.usage == b.usage
+    }
+    func hash(into h: inout Hasher) { h.combine(id) }
+}
+
+struct KeyMeta: Codable {
+    var id: String
+    var name: String
+    var policy: KeyPolicy
+}
+
+struct AgentStatus: Codable {
+    var approvedSessions: Int
+}
+
+struct CallerInfo: Codable {
+    var pid: Int32
+    var sessionId: String?
+    var appName: String?
+    var bundleId: String?
+    var teamId: String?
+    var chain: [String]
+    var aiAgent: String?
+    /// The request came through a VM or container host (Docker Desktop,
+    /// OrbStack, …); the real caller is inside it.
+    var vm: String?
+    var processes: [ProcessEntry]
+    var auditToken: [UInt32]?
+    /// An ancestor exited and the chain was re-parented to launchd.
+    var detached: Bool = false
+    /// Why the caller couldn't be verified, if it couldn't.
+    var unverified: String?
+    /// Identity for "whole app" approvals; the app sets it to the code-signing
+    /// requirement of the app process (`appPid`).
+    var appKey: String?
+    var appPid: Int32?
+    var repo: RepoRef?
+
+    /// The session approvals can apply to; none for callers we couldn't pin down.
+    /// Never for requests relayed from a VM or container (matches the core).
+    var trustedSessionId: String? { detached || unverified != nil || vm != nil ? nil : sessionId }
+    /// The app identity "whole app" approvals can use (detached callers too).
+    var trustedAppKey: String? { unverified != nil || vm != nil ? nil : appKey }
+
+    var displayName: String {
+        if let vm { return "something inside \(vm)" }
+        if let ai = aiAgent { return appName.map { "\(ai) (in \($0))" } ?? ai }
+        return appName ?? chain.first ?? "pid \(pid)"
+    }
+}
+
+struct ProcessEntry: Codable, Hashable {
+    var pid: Int32
+    var name: String
+    var path: String?
+    var args: [String]
+    var cwd: String?
+    var bundleId: String?
+    var teamId: String?
+    var signer: String?
+    var uniqueId: UInt64?
+    var pidVersion: Int32?
+    /// Designated requirement: the code's stable signing identity.
+    var requirement: String?
+
+    var commandLine: String {
+        args.isEmpty ? name : args.map { $0.contains(" ") ? "'\($0)'" : $0 }.joined(separator: " ")
+    }
+}
+
+struct Operation: Codable {
+    var kind: String            // "auth" | "sshsig" | "unknown"
+    var user: String?
+    var namespace: String?
+}
+
+struct Destination: Codable {
+    var hostKeyFingerprint: String
+    var hostName: String?
+    var forwarded: Bool
+}
+
+struct ApprovalRequest: Codable {
+    var keyId: String
+    var keyName: String
+    var keyFingerprint: String
+    var operation: Operation
+    var destination: Destination?
+    var caller: CallerInfo
+}
+
+struct CoreEvent: Codable {
+    var event: String           // signed | denied | refused | locked
+    var keyName: String?
+    var operation: Operation?
+    var destination: Destination?
+    var caller: CallerInfo?
+    var reason: String?
+    var request: String?
+    /// For "signed": you were asked for this one (vs. remembered or allowed).
+    var prompted: Bool?
+}
+
+struct SSHSetupStatus: Codable {
+    enum Include: String, Codable { case installed, misplaced, notInstalled = "not_installed" }
+    var include: Include
+    var userConfigPath: String
+    var managedPath: String
+    var managedContents: String
+    var backupPath: String?
+}
+
+/// Who a remembered approval covers.
+enum ApprovalWho: String, Codable {
+    /// This Claude Code session, terminal tab, …
+    case session
+    /// Everything in the same app.
+    case app
+}
+
+enum ApprovalAnswer: Equatable {
+    case deny
+    case once
+    /// Remember: who, only this repo?, for how long (nil = until the keys lock).
+    case remember(who: ApprovalWho, thisRepo: Bool, seconds: Int?)
+    /// No prompt could be shown (screen locked, another user's session active).
+    case unavailable
+
+    /// JSON expected by the core (see sshush.h).
+    var json: String {
+        switch self {
+        case .deny: return #"{"answer":"deny"}"#
+        case .once: return #"{"answer":"once"}"#
+        case .remember(let who, let thisRepo, let seconds):
+            return #"{"answer":"remember","who":"\#(who.rawValue)","this_repo":\#(thisRepo),"seconds":\#(seconds.map(String.init) ?? "null")}"#
+        case .unavailable: return #"{"answer":"unavailable"}"#
+        }
+    }
+}
+
+/// A remembered approval, as listed by the core.
+struct ApprovalInfo: Codable, Identifiable, Equatable {
+    var id: UInt64
+    var keyId: String
+    var keyName: String
+    var who: ApprovalWho
+    var whoLabel: String
+    /// The session id or app key it matches.
+    var whoKey: String?
+    /// Repository it's limited to; nil = any.
+    var repo: String?
+    /// That repository's key.
+    var repoKey: String?
+    /// Seconds left; nil = until the keys lock.
+    var expiresIn: UInt64?
+    var createdAt: UInt64
+    var lastUsedAt: UInt64
+    var uses: UInt32
+}
+
+/// The git repository a request is for.
+struct RepoRef: Codable, Equatable {
+    var key: String
+    var name: String
+    var host: String?
+    var branch: String?
+    var fromCommand: Bool
+
+    /// "GitHub", "GitLab", … for well-known hosts.
+    var service: String? {
+        guard let host = host?.lowercased() else { return nil }
+        if host.contains("github") { return "GitHub" }
+        if host.contains("gitlab") { return "GitLab" }
+        if host.contains("bitbucket") { return "Bitbucket" }
+        if host.contains("codeberg") { return "Codeberg" }
+        return host
+    }
+}
+
+// MARK: - JSON helpers
+
+private let decoder: JSONDecoder = {
+    let d = JSONDecoder()
+    d.keyDecodingStrategy = .convertFromSnakeCase
+    return d
+}()
+
+private let encoder: JSONEncoder = {
+    let e = JSONEncoder()
+    e.keyEncodingStrategy = .convertToSnakeCase
+    return e
+}()
+
+private struct CoreResult<T: Decodable>: Decodable {
+    let ok: T?
+    let error: String?
+}
+
+private func take(_ p: UnsafeMutablePointer<CChar>?) -> String? {
+    guard let p else { return nil }
+    defer { sshush_string_free(p) }
+    return String(cString: p)
+}
+
+private func result<T: Decodable>(_ p: UnsafeMutablePointer<CChar>?, _: T.Type = T.self) throws -> T {
+    guard let s = take(p) else { throw CoreError(message: "no response from the core") }
+    let r = try decoder.decode(CoreResult<T>.self, from: Data(s.utf8))
+    if let e = r.error { throw CoreError(message: e) }
+    guard let ok = r.ok else { throw CoreError(message: "empty response from the core") }
+    return ok
+}
+
+func decodeJSON<T: Decodable>(_ s: UnsafePointer<CChar>, as _: T.Type) -> T? {
+    try? decoder.decode(T.self, from: Data(String(cString: s).utf8))
+}
+
+// MARK: - Platform callbacks
+
+/// What the core calls back into. Implemented by `AppModel`.
+protocol CorePlatform: AnyObject {
+    /// Called on a connection thread; may block. Returns (ml-kem secret, p256 secret).
+    func decapsulate(mlKemCiphertext: Data, p256Point: Data, reason: String) throws -> (Data, Data)
+    /// Called on a connection thread; may block until the user answers.
+    func approve(_ request: ApprovalRequest) -> ApprovalAnswer
+    func notify(_ event: CoreEvent)
+    /// Optionally enrich the core's process-table lookup. Return nil to keep it.
+    func callerInfo(pid: Int32, base: CallerInfo) -> CallerInfo?
+    /// The in-memory session key's public key (created if needed), or nil.
+    func sessionPublicKey() -> Data?
+    /// Decapsulate with the session key; never prompts.
+    func sessionDecapsulate(mlKemCiphertext: Data, p256Point: Data) throws -> (Data, Data)
+}
+
+private func box(_ p: UnsafeMutableRawPointer?) -> CorePlatform {
+    Unmanaged<PlatformBox>.fromOpaque(p!).takeUnretainedValue().platform
+}
+
+private final class PlatformBox {
+    let platform: CorePlatform
+    init(_ p: CorePlatform) { platform = p }
+}
+
+private func makePlatform(_ boxed: UnsafeMutableRawPointer) -> SshushPlatform {
+    SshushPlatform(
+        ctx: boxed,
+        decapsulate: { ctx, ct, ctLen, pt, ptLen, reason, outPQ, outT in
+            guard let ct, let pt, let outPQ, let outT else { return -1 }
+            let reasonText = reason.map { String(cString: $0) } ?? "use your SSH key"
+            do {
+                let (pq, t) = try box(ctx).decapsulate(
+                    mlKemCiphertext: Data(bytes: ct, count: ctLen),
+                    p256Point: Data(bytes: pt, count: ptLen),
+                    reason: reasonText)
+                guard pq.count == 32, t.count == 32 else { return -2 }
+                pq.copyBytes(to: outPQ, count: 32)
+                t.copyBytes(to: outT, count: 32)
+                return 0
+            } catch {
+                NSLog("SSHush: decapsulate failed: \(error.localizedDescription)")
+                return -3
+            }
+        },
+        caller_info: { ctx, pid, base in
+            guard let base, let info = decodeJSON(base, as: CallerInfo.self),
+                  let enriched = box(ctx).callerInfo(pid: pid, base: info),
+                  let data = try? encoder.encode(enriched),
+                  let json = String(data: data, encoding: .utf8)
+            else { return nil }
+            return strdup(json)
+        },
+        approve: { ctx, json in
+            guard let json, let req = decodeJSON(json, as: ApprovalRequest.self) else { return nil }
+            return strdup(box(ctx).approve(req).json)
+        },
+        notify: { ctx, json in
+            guard let json, let ev = decodeJSON(json, as: CoreEvent.self) else { return }
+            box(ctx).notify(ev)
+        },
+        free_string: { _, s in free(s) },
+        session_public_key: { ctx, out, len in
+            guard let out, let pk = box(ctx).sessionPublicKey(), pk.count <= len else { return 0 }
+            pk.copyBytes(to: out, count: pk.count)
+            return pk.count
+        },
+        session_decapsulate: { ctx, ct, ctLen, pt, ptLen, outPQ, outT in
+            guard let ct, let pt, let outPQ, let outT else { return -1 }
+            do {
+                let (pq, t) = try box(ctx).sessionDecapsulate(
+                    mlKemCiphertext: Data(bytes: ct, count: ctLen), p256Point: Data(bytes: pt, count: ptLen))
+                guard pq.count == 32, t.count == 32 else { return -2 }
+                pq.copyBytes(to: outPQ, count: 32)
+                t.copyBytes(to: outT, count: 32)
+                return 0
+            } catch {
+                return -3
+            }
+        }
+    )
+}
+
+// MARK: - Agent handle
+
+final class CoreAgent {
+    private let handle: OpaquePointer
+    private let boxed: Unmanaged<PlatformBox>
+    let socketPath: String
+
+    init(dataDir: URL, socketPath: String, devicePublicKey: Data, platform: CorePlatform) throws {
+        let boxed = Unmanaged.passRetained(PlatformBox(platform))
+        var err: UnsafeMutablePointer<CChar>?
+        let h = devicePublicKey.withUnsafeBytes { pk in
+            sshush_agent_start(dataDir.path, socketPath,
+                           pk.bindMemory(to: UInt8.self).baseAddress, pk.count,
+                           makePlatform(boxed.toOpaque()), &err)
+        }
+        guard let h else {
+            boxed.release()
+            throw CoreError(message: take(err) ?? "the agent didn't start")
+        }
+        self.handle = h
+        self.boxed = boxed
+        self.socketPath = socketPath
+    }
+
+    deinit {
+        sshush_agent_stop(handle)
+        boxed.release()
+    }
+
+    func lockAll() { sshush_agent_lock_all(handle) }
+
+    func keys() throws -> [KeyInfo] { try result(sshush_agent_list_keys(handle)) }
+
+    func status() throws -> AgentStatus { try result(sshush_agent_status(handle)) }
+
+    func approvals() throws -> [ApprovalInfo] { try result(sshush_agent_list_approvals(handle)) }
+
+    /// Forget one approval, or all of them (nil).
+    @discardableResult
+    func revokeApproval(_ id: UInt64?) -> Bool { sshush_agent_revoke_approval(handle, id ?? 0) }
+
+    @discardableResult
+    func importOpenSSH(pem: String, passphrase: String?, name: String, source: String?) throws -> KeyInfo {
+        try result(sshush_agent_import_openssh(handle, pem, passphrase, name, source))
+    }
+
+    func generateKey(name: String, comment: String) throws -> KeyInfo {
+        try result(sshush_agent_generate_key(handle, name, comment))
+    }
+
+    /// Shows Touch ID.
+    func exportOpenSSH(keyId: String, passphrase: String) throws -> String {
+        try result(sshush_agent_export_openssh(handle, keyId, passphrase))
+    }
+
+    func deleteKey(_ id: String) throws { _ = try result(sshush_agent_delete_key(handle, id), Bool.self) }
+
+    func updateKey(_ id: String, name: String? = nil, policy: KeyPolicy? = nil) throws {
+        let policyJSON = try policy.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
+        _ = try result(sshush_agent_update_key(handle, id, name, policyJSON), KeyMeta.self)
+    }
+
+    func sshSetupStatus() throws -> SSHSetupStatus { try result(sshush_agent_ssh_setup_status(handle)) }
+
+    @discardableResult
+    func setSSHSetup(enabled: Bool) throws -> SSHSetupStatus { try result(sshush_agent_ssh_setup(handle, enabled)) }
+
+    static func recipient(for devicePublicKey: Data) -> String? {
+        devicePublicKey.withUnsafeBytes { pk in
+            try? result(sshush_device_recipient(pk.bindMemory(to: UInt8.self).baseAddress, pk.count), String.self)
+        }
+    }
+}

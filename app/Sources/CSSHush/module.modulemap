@@ -1,0 +1,5 @@
+module CSSHush {
+    header "../../../core/include/sshush.h"
+    link "sshush_core"
+    export *
+}
