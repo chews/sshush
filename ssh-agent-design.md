@@ -219,7 +219,7 @@ Because `ssh-keygen -Y sign` uses `SSH_AUTH_SOCK`, not ssh config:
 | `~/.ssh/id_*` file, no passphrase | Import (§5.3); offer to delete the file. |
 | `~/.ssh/id_*` file with a passphrase | Ask for the passphrase once, import, offer to delete the file. Also offer to remove the copy macOS saved in the Keychain (`UseKeychain yes`). |
 | Loaded in the system `ssh-agent` only | Can't be read out of the agent; import from the file instead. |
-| 1Password | No automatic import. The user exports the private key from 1Password, then imports the file. |
+| 1Password | "Import from 1Password" lists SSH Key items via the 1Password CLI (`op item list --categories "SSH Key"`), then reads the chosen one with `op read "op://<vault>/<item>/private key?ssh-format=openssh"`. Needs the CLI installed with "Integrate with 1Password CLI" on; 1Password asks the user to approve. The key stays in 1Password too. |
 | Secretive / Secure Enclave keys | Can't be exported by design. Either keep using that agent for those hosts (routing above), or create a new key here and rotate. |
 | YubiKey PIV keys (`yubikey-agent`) or FIDO2 `sk-*` keys | Can't be exported either, but from Phase 1 the agent can use them where they are: register the token as a hardware-resident key (§5.5) and route its hosts here. Until then, keep the existing agent for those hosts. |
 

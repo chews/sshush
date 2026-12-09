@@ -193,6 +193,8 @@ struct KeysPane: View {
                         .help("Create a new SSH key in SSHush")
                     Button { importKey() } label: { Label("Import", systemImage: "square.and.arrow.down") }
                         .help("Import an existing SSH key file")
+                    Button { importFrom1Password() } label: { Label("1Password", systemImage: "lock.rectangle.stack") }
+                        .help("Import an SSH key stored in 1Password")
                     Spacer()
                 }
                 .padding(8)
@@ -211,6 +213,7 @@ struct KeysPane: View {
                         Button("Create a New Key…") { newKey() }
                             .buttonStyle(.borderedProminent)
                         Button("Import Existing Key…") { importKey() }
+                        Button("Import from 1Password…") { importFrom1Password() }
                     }
                 } else {
                     ContentUnavailableView("Select a key", systemImage: "key.horizontal")
@@ -222,6 +225,10 @@ struct KeysPane: View {
 
     private func newKey() {
         if let id = model.generateKey() { selection = id }
+    }
+
+    private func importFrom1Password() {
+        Task { if let id = await model.importFrom1Password() { selection = id } }
     }
 
     private func importKey() {
@@ -496,7 +503,8 @@ struct KeyDetail: View {
         let created = Date(timeIntervalSince1970: TimeInterval(key.createdAt)).formatted(date: .abbreviated, time: .omitted)
         if key.isHardware { return "Created in SSHush, \(created)" }
         if let from = key.importedFrom {
-            return "Imported from \((from as NSString).abbreviatingWithTildeInPath), \(created)"
+            let place = from.hasPrefix("/") ? (from as NSString).abbreviatingWithTildeInPath : from
+            return "Imported from \(place), \(created)"
         }
         return key.exports.isEmpty
             ? "Created in SSHush, \(created). Never exported."

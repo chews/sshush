@@ -316,6 +316,39 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Lists SSH keys in 1Password, lets the user pick one, and imports it.
+    /// Returns the new key's id. 1Password asks the user to approve each `op`
+    /// call, so this awaits rather than blocking the main thread.
+    func importFrom1Password() async -> String? {
+        guard agent != nil else { return nil }
+        let items: [OnePassword.Item]
+        do { items = try await OnePassword.listSSHKeys() } catch {
+            showError("Couldn't list keys in 1Password", error)
+            return nil
+        }
+        guard !items.isEmpty else {
+            Prompts.message(title: "No SSH keys in 1Password",
+                            message: "None of the vaults you can access have an SSH Key item.")
+            return nil
+        }
+        guard let i = Prompts.choose(
+            title: "Import from 1Password",
+            message: "Pick a key. SSHush keeps its own encrypted copy; the original stays in 1Password. Only Ed25519 keys are supported.",
+            options: items.map(\.label), confirm: "Import")
+        else { return nil }
+        let item = items[i]
+        do {
+            let pem = try await OnePassword.privateKey(item)
+            guard let agent else { return nil }
+            let info = try agent.importOpenSSH(pem: pem, passphrase: nil, name: item.title, source: item.source)
+            refresh()
+            return info.id
+        } catch {
+            showError("Couldn't import \(item.title)", error)
+            return nil
+        }
+    }
+
     /// Asks for a name and a kind (portable Ed25519 or hardware-bound
     /// Secure Enclave P-256), creates the key, returns its id.
     func generateKey() -> String? {

@@ -138,6 +138,21 @@ enum Prompts {
         let kind: NewKey.Kind = hardware.state == .on ? .secureEnclave(everySignature: every.state == .on) : .portable
         return NewKey(name: name, kind: kind)
     }
+
+    /// A pop-up menu of `options`; returns the chosen index, or nil if cancelled.
+    static func choose(title: String, message: String, options: [String], confirm: String) -> Int? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: confirm)
+        alert.addButton(withTitle: "Cancel")
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26), pullsDown: false)
+        popup.addItems(withTitles: options)
+        alert.accessoryView = popup
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return popup.indexOfSelectedItem
+    }
 }
 
 /// Groups radio buttons (same superview + same action) and reports changes.
