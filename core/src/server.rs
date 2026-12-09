@@ -158,12 +158,11 @@ impl Server {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        // Create the socket owner-only from the start (no window where it's
-        // reachable with looser permissions).
-        let old_umask = unsafe { libc::umask(0o177) };
-        let bound = UnixListener::bind(&path);
-        unsafe { libc::umask(old_umask) };
-        let listener = bound?;
+        // No umask dance: umask is process-wide, so changing it here raced
+        // with other threads creating files and directories (they'd get
+        // mode 0600 dirs). The directory is ours and 0700 (checked above), so
+        // the socket is unreachable to anyone else until it's tightened.
+        let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
 
         let stop = Arc::new(AtomicBool::new(false));
