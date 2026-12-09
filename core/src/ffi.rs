@@ -15,6 +15,7 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::agent::{Agent, AgentConfig};
+use crate::hardware::{HardwareError, HardwareKey, HardwareSignRequest};
 use crate::hybrid::{DeviceDecapsulator, DevicePublicKey, SharedSecrets};
 use crate::platform::{Approval, ApprovalRequest, CallerInfo, Event, Peer, Platform};
 use crate::policy::KeyPolicy;
@@ -65,6 +66,20 @@ pub struct SshushPlatform {
         out_ml_kem: *mut u8,
         out_p256: *mut u8,
     ) -> i32,
+    /// Sign with a hardware-resident key. `request_json` is a
+    /// `HardwareSignRequest` (data base64). Returns JSON freed with
+    /// `free_string`: `{"signature":"<base64 raw signature>"}` or
+    /// `{"error":"…","kind":"unavailable"|"cancelled"|"failed"}`. NULL = failed.
+    pub hardware_sign: extern "C" fn(ctx: *mut c_void, request_json: *const c_char) -> *mut c_char,
+    /// Whether a hardware key's device is present. `key_json` is a `HardwareKey`.
+    pub hardware_available: extern "C" fn(ctx: *mut c_void, key_json: *const c_char) -> bool,
+}
+
+#[derive(serde::Deserialize)]
+struct HardwareSignAnswer {
+    signature: Option<String>,
+    error: Option<String>,
+    kind: Option<String>,
 }
 
 // The Swift side guarantees its callbacks are thread-safe.
@@ -120,6 +135,38 @@ impl Platform for FfiPlatform {
         } else {
             Err(format!("session key operation failed ({rc})"))
         }
+    }
+
+    fn hardware_sign(&self, request: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareError> {
+        use base64::Engine;
+        let json = serde_json::to_string(request).map_err(|e| HardwareError::Failed(e.to_string()))?;
+        let json = CString::new(json).map_err(|e| HardwareError::Failed(e.to_string()))?;
+        let out = (self.0.hardware_sign)(self.0.ctx, json.as_ptr());
+        if out.is_null() {
+            return Err(HardwareError::Failed("no answer from the platform".into()));
+        }
+        let answer = unsafe { CStr::from_ptr(out) }
+            .to_str()
+            .ok()
+            .and_then(|s| serde_json::from_str::<HardwareSignAnswer>(s).ok());
+        (self.0.free_string)(self.0.ctx, out);
+        let answer = answer.ok_or_else(|| HardwareError::Failed("unreadable answer from the platform".into()))?;
+        if let Some(sig) = answer.signature {
+            return base64::prelude::BASE64_STANDARD
+                .decode(sig)
+                .map_err(|e| HardwareError::Failed(format!("bad signature encoding: {e}")));
+        }
+        let why = answer.error.unwrap_or_else(|| "unknown error".into());
+        Err(match answer.kind.as_deref() {
+            Some("unavailable") => HardwareError::Unavailable(why),
+            Some("cancelled") => HardwareError::Cancelled,
+            _ => HardwareError::Failed(why),
+        })
+    }
+
+    fn hardware_available(&self, key: &HardwareKey) -> bool {
+        let Ok(json) = CString::new(serde_json::to_string(key).unwrap_or_default()) else { return false };
+        (self.0.hardware_available)(self.0.ctx, json.as_ptr())
     }
 
     fn caller_info(&self, peer: Peer) -> CallerInfo {
@@ -380,6 +427,49 @@ pub unsafe extern "C" fn sshush_agent_generate_key(
     let name = unsafe { str_arg(name) }.unwrap_or_default();
     let comment = unsafe { str_arg(comment) }.unwrap_or_default();
     match a.agent.store().generate(name, comment) {
+        Ok(info) => {
+            a.sync_ssh_config();
+            ok(info)
+        }
+        Err(e) => err(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AddHardwareKey {
+    name: String,
+    #[serde(default)]
+    comment: String,
+    /// SSH key type, e.g. "ecdsa-sha2-nistp256".
+    algorithm: String,
+    /// Base64 of the device's public key (SEC1 point for ECDSA).
+    public_key: String,
+    hardware: HardwareKey,
+}
+
+/// Register a hardware-resident key the app just created (e.g. in the
+/// Secure Enclave). `request_json`: `{"name", "comment", "algorithm",
+/// "public_key": base64, "hardware": HardwareKey}`. `{"ok": KeyInfo}`
+///
+/// # Safety
+/// `agent` must be a live handle; `request_json` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_add_hardware_key(
+    agent: *const SshushAgent,
+    request_json: *const c_char,
+) -> *mut c_char {
+    use base64::Engine;
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(json) = (unsafe { str_arg(request_json) }) else { return err("request is required") };
+    let req: AddHardwareKey = match serde_json::from_str(json) {
+        Ok(r) => r,
+        Err(e) => return err(format!("invalid request: {e}")),
+    };
+    let public = match base64::prelude::BASE64_STANDARD.decode(&req.public_key) {
+        Ok(p) => p,
+        Err(e) => return err(format!("invalid public key: {e}")),
+    };
+    match a.agent.store().add_hardware(&req.name, &req.comment, &req.algorithm, &public, req.hardware) {
         Ok(info) => {
             a.sync_ssh_config();
             ok(info)

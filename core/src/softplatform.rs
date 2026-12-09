@@ -6,11 +6,13 @@
 
 use std::fs;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use zeroize::Zeroizing;
 
+use crate::hardware::{Factor, HardwareError, HardwareKey, HardwareKind, HardwareSignRequest, Interaction};
 use crate::hybrid::software::SoftwareDevice;
 use crate::hybrid::{DeviceDecapsulator, SharedSecrets};
 use crate::platform::{Approval, ApprovalRequest, CallerInfo, Event, Grant, Peer, Platform, Who};
@@ -36,6 +38,13 @@ pub struct SoftPlatform {
     pub log: Mutex<Vec<String>>,
     /// Software stand-in for the in-memory session key.
     session: Mutex<Option<SoftwareDevice>>,
+    /// Software stand-in for a hardware device: handle → P-256 secret scalar.
+    hardware: Mutex<HashMap<String, Zeroizing<[u8; 32]>>>,
+    /// If set, the stand-in device keeps its keys here (one file per
+    /// handle), so `sshush-dev` keeps them across runs.
+    hardware_dir: Option<PathBuf>,
+    /// Pretend the device is unplugged.
+    pub hardware_present: std::sync::atomic::AtomicBool,
 }
 
 impl SoftPlatform {
@@ -46,7 +55,72 @@ impl SoftPlatform {
             prompt_lock: Mutex::new(()),
             log: Mutex::new(vec![]),
             session: Mutex::new(None),
+            hardware: Mutex::new(HashMap::new()),
+            hardware_dir: None,
+            hardware_present: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// Keep the stand-in hardware device's keys in `dir`.
+    pub fn with_hardware_dir(mut self, dir: PathBuf) -> Self {
+        self.hardware_dir = Some(dir);
+        self
+    }
+
+    /// Make a P-256 key on the stand-in device, like the app does in the
+    /// Secure Enclave. Returns the SEC1 public point and the key reference
+    /// to pass to `Store::add_hardware`.
+    pub fn create_hardware_key(&self, per_signature_presence: bool) -> std::io::Result<(Vec<u8>, HardwareKey)> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        let sk = loop {
+            getrandom::fill(secret.as_mut()).map_err(std::io::Error::other)?;
+            if let Ok(sk) = p256::ecdsa::SigningKey::from_slice(secret.as_ref()) {
+                break sk;
+            }
+        };
+        let mut h = [0u8; 8];
+        getrandom::fill(&mut h).map_err(std::io::Error::other)?;
+        let handle: String = h.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(dir) = &self.hardware_dir {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::create_dir_all(dir)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(&handle))?
+                .write_all(secret.as_ref())?;
+        }
+        self.hardware.lock().unwrap().insert(handle.clone(), secret);
+        let factors = vec![Factor::UserPresence];
+        let interaction = if per_signature_presence {
+            Interaction { per_unlock: vec![], per_signature: factors }
+        } else {
+            Interaction { per_unlock: factors, per_signature: vec![] }
+        };
+        // Like the app's Secure Enclave keys: sealed unless the device
+        // itself checks every signature.
+        let key = HardwareKey {
+            kind: HardwareKind::SoftwareTest,
+            handle,
+            sealed: !per_signature_presence,
+            device: Some("Test device".into()),
+            interaction,
+        };
+        Ok((sk.verifying_key().to_sec1_point(false).as_bytes().to_vec(), key))
+    }
+
+    fn hardware_secret(&self, handle: &str) -> Option<Zeroizing<[u8; 32]>> {
+        if let Some(s) = self.hardware.lock().unwrap().get(handle) {
+            return Some(s.clone());
+        }
+        let dir = self.hardware_dir.as_ref()?;
+        if handle.is_empty() || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes = Zeroizing::new(fs::read(dir.join(handle)).ok()?);
+        let secret: [u8; 32] = bytes.as_slice().try_into().ok()?;
+        Some(Zeroizing::new(secret))
     }
 
     /// Load or create the development device key file.
@@ -86,6 +160,38 @@ impl Platform for SoftPlatform {
             Some(d) => d.decapsulate(ct_pq, ct_t, ""),
             None => Err("no session key".into()),
         }
+    }
+
+    fn hardware_sign(&self, req: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareError> {
+        use p256::ecdsa::signature::Signer as _;
+        if req.key.kind != HardwareKind::SoftwareTest {
+            return Err(HardwareError::Unavailable(format!("{} isn't on this platform", req.key.kind.label())));
+        }
+        if !self.hardware_available(req.key) {
+            return Err(HardwareError::Unavailable("unplugged".into()));
+        }
+        if req.algorithm != "ecdsa-sha2-nistp256" {
+            return Err(HardwareError::Failed(format!("can't sign {}", req.algorithm)));
+        }
+        if req.unlock || !req.key.interaction.per_signature.is_empty() {
+            self.log.lock().unwrap().push(format!("hw-unlock: {}", req.reason));
+            if self.mode == ApproveMode::Deny {
+                return Err(HardwareError::Cancelled);
+            }
+        }
+        let secret = self.hardware_secret(&req.key.handle).ok_or_else(|| HardwareError::Unavailable("no such key".into()))?;
+        let sk = p256::ecdsa::SigningKey::from_slice(secret.as_ref()).map_err(|e| HardwareError::Failed(e.to_string()))?;
+        let sig: p256::ecdsa::Signature = sk.sign(req.data);
+        self.log.lock().unwrap().push(format!("hw-sign: {}", req.key_name));
+        Ok(sig.to_bytes().to_vec())
+    }
+
+    fn hardware_available(&self, key: &HardwareKey) -> bool {
+        // A sealed key's handle isn't known until it's unlocked, so only
+        // the device's presence can be checked.
+        key.kind == HardwareKind::SoftwareTest
+            && self.hardware_present.load(std::sync::atomic::Ordering::Relaxed)
+            && (key.sealed || self.hardware_secret(&key.handle).is_some())
     }
 
     fn caller_info(&self, peer: Peer) -> CallerInfo {

@@ -95,4 +95,25 @@ stop_agent; start_agent deny
 rm -f "$T/msg.sig"; ssh-keygen -Y sign -n git -f "$PUB" "$T/msg" </dev/null 2>/dev/null && fail "signed although the user denied" || pass "user denies: no signature"
 ssh "${SSHOPTS[@]}" "$USER@127.0.0.1" true 2>/dev/null && fail "login although the user denied" || pass "user denies: no login"
 
+# Hardware-resident key (ECDSA P-256 on the stand-in device, the same path
+# the app uses for Secure Enclave keys): signing is forwarded to the device.
+stop_agent
+"$BIN" --dir "$T/kw" create-hardware "hw key" > "$T/hw.json"
+HW_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$T/hw.json")
+HW_PUB="$T/kw/keys/$HW_ID.pub"
+grep -q '^ecdsa-sha2-nistp256 ' "$HW_PUB" && pass "hardware key created (ecdsa-sha2-nistp256)" || fail "unexpected hardware public key"
+HW_HANDLE=$(ls "$T/kw/dev-hardware")
+grep -rq "$HW_HANDLE" "$T/kw/keys" && fail "hardware key reference stored in the clear" || pass "hardware key reference stored only encrypted (sealed)"
+python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["exportable"])' "$T/hw.json" && pass "hardware key is not exportable" || fail "hardware key claims to be exportable"
+start_agent session
+ssh-add -l | grep -q "$(ssh-keygen -lf "$HW_PUB" | awk '{print $2}').*(ECDSA)" && pass "ssh-add -l lists the hardware key" || fail "hardware key not listed"
+rm -f "$T/msg.sig"; ssh-keygen -Y sign -n git -f "$HW_PUB" "$T/msg" </dev/null 2>/dev/null && pass "ssh-keygen -Y sign with the hardware key" || fail "hardware sshsig sign failed"
+echo "me $(cat "$HW_PUB")" > "$T/allowed_signers_hw"
+ssh-keygen -Y verify -f "$T/allowed_signers_hw" -I me -n git -s "$T/msg.sig" < "$T/msg" >/dev/null 2>&1 && pass "hardware signature verifies with ssh-keygen" || fail "hardware signature didn't verify"
+cp "$HW_PUB" "$T/authorized_keys"
+HWOPTS=(-p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentityAgent="$SSH_AUTH_SOCK" -o IdentityFile="$HW_PUB" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR)
+ssh "${HWOPTS[@]}" "$USER@127.0.0.1" true && pass "ssh login with the hardware key works" || fail "hardware ssh login failed (see $T/sshd.log)"
+stop_agent; start_agent deny
+ssh "${HWOPTS[@]}" "$USER@127.0.0.1" true 2>/dev/null && fail "hardware login although the user denied" || pass "user denies: no hardware login"
+
 print "\nAll OpenSSH checks passed."

@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod classify;
 pub mod ffi;
+pub mod hardware;
 pub mod hybrid;
 pub mod platform;
 pub mod policy;

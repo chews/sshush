@@ -6,6 +6,11 @@
 //! - `keys/<id>.pub`  — the public key in OpenSSH format (for `IdentityFile`
 //!   in ssh config, and so listing keys never needs an unlock).
 //! - `keys/<id>.json` — name, policy and history. Not secret.
+//!
+//! Hardware-resident keys (see [`crate::hardware`]) keep their private key in
+//! the device; `<id>.json` holds its [`HardwareKey`] reference. If the
+//! reference is `sealed`, `<id>.age` holds the handle (not a private key)
+//! instead of an OpenSSH key.
 
 use std::fs;
 use std::io::Write;
@@ -16,6 +21,7 @@ use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::hardware::{self, HardwareKey, KeyBackend};
 use crate::hybrid::{self, DeviceIdentity, DevicePublicKey};
 use crate::policy::KeyPolicy;
 
@@ -41,6 +47,10 @@ pub enum StoreError {
     Encrypt(String),
     #[error("couldn't decrypt the key (cancelled, or the Secure Enclave key doesn't match)")]
     Decrypt,
+    #[error("this key lives in {0} and can't be exported")]
+    NotExportable(&'static str),
+    #[error("{0}")]
+    Hardware(#[from] hardware::EncodeError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +67,23 @@ pub struct KeyMeta {
     pub policy: KeyPolicy,
     #[serde(default)]
     pub exports: Vec<ExportRecord>,
+    /// Set for hardware-resident keys; `None` = a software key in `<id>.age`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareKey>,
+}
+
+impl KeyMeta {
+    pub fn backend(&self) -> KeyBackend<'_> {
+        match &self.hardware {
+            Some(hw) => KeyBackend::Hardware(hw),
+            None => KeyBackend::Software,
+        }
+    }
+
+    /// Only software keys can ever leave SSHush.
+    pub fn exportable(&self) -> bool {
+        self.hardware.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +110,7 @@ pub struct KeyInfo {
     pub public_key: String,
     pub public_key_path: String,
     pub usage: Usage,
+    pub exportable: bool,
 }
 
 pub struct Store {
@@ -153,6 +181,7 @@ impl Store {
             let public_key = fs::read_to_string(&pub_path)?.trim().to_string();
             let usage = self.usage(&meta.id);
             out.push(KeyInfo {
+                exportable: meta.exportable(),
                 meta,
                 public_key,
                 public_key_path: pub_path.to_string_lossy().into_owned(),
@@ -206,15 +235,61 @@ impl Store {
         self.add(key, name, None)
     }
 
-    fn add(&self, key: PrivateKey, name: &str, imported_from: Option<String>) -> Result<KeyInfo, StoreError> {
+    /// Register a hardware-resident key the platform just created (or found
+    /// on a device). `algorithm` and `public_key` are the device's native
+    /// form, see [`hardware::public_key_from_device`].
+    pub fn add_hardware(
+        &self,
+        name: &str,
+        comment: &str,
+        algorithm: &str,
+        public_key: &[u8],
+        mut hardware: HardwareKey,
+    ) -> Result<KeyInfo, StoreError> {
+        let public = hardware::public_key_from_device(algorithm, public_key, comment)?;
+        let (id, name, fingerprint) = self.new_entry(&public, name)?;
+        if hardware.sealed {
+            let handle = Zeroizing::new(std::mem::take(&mut hardware.handle));
+            let encrypted =
+                hybrid::encrypt_to_device(&self.device, handle.as_bytes()).map_err(StoreError::Encrypt)?;
+            write_atomic(&self.path(&id, "age"), &encrypted, 0o600)?;
+        }
+        let meta = KeyMeta {
+            id: id.clone(),
+            name,
+            algorithm: public.algorithm().to_string(),
+            fingerprint,
+            comment: public.comment().to_string(),
+            created_at: now(),
+            imported_from: None,
+            policy: KeyPolicy::default(),
+            exports: vec![],
+            hardware: Some(hardware),
+        };
+        write_atomic(&self.path(&id, "pub"), format!("{}\n", public.to_openssh()?).as_bytes(), 0o644)?;
+        self.save_meta(&meta)?;
+        self.info(&id)
+    }
+
+    /// A fresh id, the cleaned-up name and the fingerprint, refusing a key
+    /// that's already stored.
+    fn new_entry(&self, public: &PublicKey, name: &str) -> Result<(String, String, String), StoreError> {
         let name = name.trim();
         let name = if name.is_empty() { "SSH key" } else { name };
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
         if let Some(existing) = self.list()?.into_iter().find(|k| k.meta.fingerprint == fingerprint) {
             return Err(StoreError::Duplicate(existing.meta.name));
         }
+        Ok((new_id(), name.to_string(), fingerprint))
+    }
 
-        let id = new_id();
+    fn info(&self, id: &str) -> Result<KeyInfo, StoreError> {
+        self.list()?.into_iter().find(|k| k.meta.id == id).ok_or_else(|| StoreError::NotFound(id.into()))
+    }
+
+    fn add(&self, key: PrivateKey, name: &str, imported_from: Option<String>) -> Result<KeyInfo, StoreError> {
+        let (id, name, fingerprint) = self.new_entry(key.public_key(), name)?;
+
         let plaintext = key.to_openssh(LineEnding::LF)?;
         let encrypted =
             hybrid::encrypt_to_device(&self.device, plaintext.as_bytes()).map_err(StoreError::Encrypt)?;
@@ -222,7 +297,7 @@ impl Store {
 
         let meta = KeyMeta {
             id: id.clone(),
-            name: name.to_string(),
+            name,
             algorithm: key.algorithm().to_string(),
             fingerprint,
             comment: key.comment().to_string(),
@@ -230,24 +305,29 @@ impl Store {
             imported_from,
             policy: KeyPolicy::default(),
             exports: vec![],
+            hardware: None,
         };
         write_atomic(&self.path(&id, "age"), &encrypted, 0o600)?;
         write_atomic(&self.path(&id, "pub"), format!("{}\n", key.public_key().to_openssh()?).as_bytes(), 0o644)?;
         self.save_meta(&meta)?;
-        let info = self
-            .list()?
-            .into_iter()
-            .find(|k| k.meta.id == id)
-            .expect("just written");
-        Ok(info)
+        self.info(&id)
     }
 
     /// Decrypt a key through the device identity (Touch ID on macOS).
     pub fn unlock(&self, id: &str, identity: &DeviceIdentity<'_>) -> Result<PrivateKey, StoreError> {
-        let encrypted = fs::read(self.path(id, "age")).map_err(|_| StoreError::NotFound(id.into()))?;
-        let plaintext = Zeroizing::new(age::decrypt(identity, &encrypted).map_err(|_| StoreError::Decrypt)?);
+        if let KeyBackend::Hardware(hw) = self.meta(id)?.backend() {
+            return Err(StoreError::NotExportable(hw.kind.label()));
+        }
+        let plaintext = self.decrypt(id, identity)?;
         let pem = std::str::from_utf8(&plaintext).map_err(|_| StoreError::Decrypt)?;
         Ok(PrivateKey::from_openssh(pem)?)
+    }
+
+    /// The decrypted `<id>.age`: an OpenSSH key, or a sealed hardware
+    /// handle. For the agent only; never exposed through the FFI.
+    pub(crate) fn decrypt(&self, id: &str, identity: &DeviceIdentity<'_>) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        let encrypted = fs::read(self.path(id, "age")).map_err(|_| StoreError::NotFound(id.into()))?;
+        Ok(Zeroizing::new(age::decrypt(identity, &encrypted).map_err(|_| StoreError::Decrypt)?))
     }
 
     /// Export as a passphrase-protected OpenSSH key (bcrypt-pbkdf + AES-256),
@@ -403,6 +483,57 @@ mod tests {
         assert!(info.usage.git_signing.is_some() && info.usage.last_used.is_some());
         store.delete(&id).unwrap();
         assert_eq!(fs::read_dir(dir.path().join("keys")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn hardware_keys_are_stored_by_reference_and_never_export() {
+        use crate::softplatform::{ApproveMode, SoftPlatform};
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let hw = SoftPlatform::new(SoftwareDevice::generate(), ApproveMode::Deny);
+        let (point, key) = hw.create_hardware_key(false).unwrap();
+
+        let info = store.add_hardware(" Laptop ", "me@mac", "ecdsa-sha2-nistp256", &point, key.clone()).unwrap();
+        assert_eq!(info.meta.name, "Laptop");
+        assert_eq!(info.meta.algorithm, "ecdsa-sha2-nistp256");
+        assert!(info.public_key.starts_with("ecdsa-sha2-nistp256 ") && info.public_key.ends_with(" me@mac"));
+        assert!(!info.exportable);
+        // Sealed: the handle is only stored encrypted to the device.
+        assert!(key.sealed && !key.handle.is_empty());
+        let stored = info.meta.hardware.clone().unwrap();
+        assert_eq!(stored.handle, "", "handle not in the metadata");
+        assert_eq!(stored.interaction, key.interaction);
+        for entry in fs::read_dir(dir.path().join("keys")).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!bytes.windows(key.handle.len()).any(|w| w == key.handle.as_bytes()), "handle found on disk");
+        }
+        let identity = DeviceIdentity { public: device.public_key(), decapsulator: &device, reason: "test".into() };
+        assert_eq!(store.decrypt(&info.meta.id, &identity).unwrap().as_slice(), key.handle.as_bytes());
+        // The reference survives a metadata round trip (rename, policy edits).
+        let mut meta = store.meta(&info.meta.id).unwrap();
+        meta.name = "Renamed".into();
+        store.save_meta(&meta).unwrap();
+        assert_eq!(store.meta(&info.meta.id).unwrap().hardware, Some(stored));
+        // A device-gated key (every signature) keeps its handle in the clear.
+        let (point2, strict) = hw.create_hardware_key(true).unwrap();
+        assert!(!strict.sealed);
+        let info2 = store.add_hardware("strict", "", "ecdsa-sha2-nistp256", &point2, strict.clone()).unwrap();
+        assert_eq!(info2.meta.hardware, Some(strict));
+        assert!(!dir.path().join("keys").join(format!("{}.age", info2.meta.id)).exists());
+        store.delete(&info2.meta.id).unwrap();
+
+        assert!(matches!(store.unlock(&info.meta.id, &identity), Err(StoreError::NotExportable(_))));
+        assert!(matches!(store.export_openssh(&info.meta.id, &identity, "pass"), Err(StoreError::NotExportable(_))));
+        assert!(store.meta(&info.meta.id).unwrap().exports.is_empty());
+        assert!(matches!(
+            store.add_hardware("again", "", "ecdsa-sha2-nistp256", &point, key),
+            Err(StoreError::Duplicate(_))
+        ));
+        // Software keys say they're exportable.
+        assert!(store.generate("soft", "").unwrap().exportable);
+        store.delete(&info.meta.id).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 
     #[test]

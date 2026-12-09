@@ -7,6 +7,7 @@
 //! ```text
 //! sshush-dev --dir /tmp/kw import ~/.ssh/test_key "test key"
 //! sshush-dev --dir /tmp/kw serve [--approve session|once|deny|ask]
+//! sshush-dev --dir /tmp/kw create-hardware "hw key" [--every-signature]
 //! sshush-dev --dir /tmp/kw list
 //! ```
 
@@ -20,7 +21,7 @@ use sshush_core::store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | list | serve [--approve session|once|deny|ask]>"
+        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | create-hardware NAME [--every-signature] | list | serve [--approve session|once|deny|ask]>"
     );
     std::process::exit(2)
 }
@@ -37,6 +38,13 @@ fn main() {
     let passphrase = take_opt("--passphrase");
 
     let device_pub = take_opt("--device-pub");
+    let every_signature = match args.iter().position(|a| a == "--every-signature") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
 
     // Import into a real SSHush store, encrypting to the Mac's Secure
     // Enclave device key (public half written by the app). Testing only.
@@ -61,7 +69,22 @@ fn main() {
     let device = SoftPlatform::load_or_create_device(&dir.join("dev-device.key")).expect("device key");
     let store = Store::open(&dir, device.public_key()).expect("open store");
 
+    // Stand-in for a hardware device (P-256 keys in plain files). Testing only.
+    let hardware_dir = dir.join("dev-hardware");
+
     match args.first().map(String::as_str) {
+        Some("create-hardware") => {
+            let name = args.get(1).cloned().unwrap_or_else(|| "hardware key".into());
+            let platform = SoftPlatform::new(device, ApproveMode::Deny).with_hardware_dir(hardware_dir);
+            let (point, hw) = platform.create_hardware_key(every_signature).expect("create hardware key");
+            match store.add_hardware(&name, "sshush-dev hardware key", "ecdsa-sha2-nistp256", &point, hw) {
+                Ok(info) => println!("{}", serde_json::to_string_pretty(&info).unwrap()),
+                Err(e) => {
+                    eprintln!("create failed: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
         Some("import") => {
             let file = args.get(1).unwrap_or_else(|| usage());
             let name = args.get(2).cloned().unwrap_or_else(|| "imported key".into());
@@ -85,7 +108,7 @@ fn main() {
                 Some("deny") => ApproveMode::Deny,
                 Some(_) => usage(),
             };
-            let platform = Arc::new(SoftPlatform::new(device, mode));
+            let platform = Arc::new(SoftPlatform::new(device, mode).with_hardware_dir(hardware_dir));
             let agent = Arc::new(Agent::new(
                 store,
                 platform.device.public_key(),

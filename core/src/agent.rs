@@ -10,6 +10,7 @@ use ssh_key::encoding::Encode;
 use ssh_key::{HashAlg, PrivateKey, PublicKey, Signature};
 
 use crate::classify::{self, Operation};
+use crate::hardware::{self, HardwareError, HardwareKey, HardwareSignRequest, KeyBackend};
 use crate::hybrid::{DeviceDecapsulator, DeviceIdentity, DevicePublicKey, SharedSecrets};
 use crate::platform::{Approval, ApprovalRequest, CallerInfo, Destination, Event, Grant, Peer, Platform, Who};
 use crate::policy::{self, Decision, DestinationInput, PolicyInput};
@@ -50,6 +51,10 @@ struct State {
     next_id: u64,
     /// Key id → (session public key it's wrapped to, age ciphertext).
     wrapped: HashMap<String, (DevicePublicKey, Vec<u8>)>,
+    /// Hardware keys used since the keys last locked: their `per_unlock`
+    /// interaction (Touch ID, PIN) is done. The hardware counterpart of
+    /// `wrapped`.
+    hardware_unlocked: std::collections::HashSet<String>,
 }
 
 /// Lets the session key act as an age identity.
@@ -255,6 +260,7 @@ impl Agent {
         let mut s = self.state.lock().unwrap();
         s.approvals.clear();
         s.wrapped.clear();
+        s.hardware_unlocked.clear();
         drop(s);
         self.platform.notify(&Event::Locked);
     }
@@ -368,7 +374,7 @@ impl Agent {
         };
         match request {
             Request::RequestIdentities => self.identities(conn),
-            Request::Sign { key_blob, data, flags: _ } => self.sign(conn, &key_blob, &data),
+            Request::Sign { key_blob, data, flags } => self.sign(conn, &key_blob, &data, flags),
             Request::Extension { name, contents } if name == sessionbind::EXTENSION_NAME => {
                 match sessionbind::parse_and_verify(&contents) {
                     Ok(binding) => {
@@ -409,6 +415,12 @@ impl Agent {
                     continue;
                 }
             }
+            // Don't offer a key whose device isn't plugged in.
+            if let KeyBackend::Hardware(hw) = k.meta.backend() {
+                if !self.platform.hardware_available(hw) {
+                    continue;
+                }
+            }
             if let Ok(pk) = PublicKey::from_openssh(&k.public_key) {
                 if let Ok(blob) = pk.key_data().encode_vec() {
                     answer.push((blob, k.meta.name.clone()));
@@ -428,7 +440,7 @@ impl Agent {
         })
     }
 
-    fn sign(&self, conn: &mut Connection, key_blob: &[u8], data: &[u8]) -> Vec<u8> {
+    fn sign(&self, conn: &mut Connection, key_blob: &[u8], data: &[u8], flags: u32) -> Vec<u8> {
         let caller = self.caller(conn);
         let Some(key) = self.find_key(key_blob) else {
             return proto::failure();
@@ -550,12 +562,19 @@ impl Agent {
             key.meta.name,
             describe_for_prompt(&operation, destination.as_ref())
         );
-        let signature = match self.with_key(&key.meta.id, &reason, |k| k.try_sign(data)) {
-            Ok(Ok(sig)) => sig,
-            _ => {
+        let signed = match key.meta.backend() {
+            KeyBackend::Software => match self.with_key(&key.meta.id, &reason, |k| k.try_sign(data)) {
+                Ok(Ok(sig)) => Ok(sig),
+                _ => Err("couldn't unlock the key".to_string()),
+            },
+            KeyBackend::Hardware(hw) => self.sign_hardware(&key, hw, data, flags, &reason),
+        };
+        let signature = match signed {
+            Ok(sig) => sig,
+            Err(reason) => {
                 self.platform.notify(&Event::Denied {
                     key_name: Some(key.meta.name.clone()),
-                    reason: "couldn't unlock the key".into(),
+                    reason,
                     caller,
                 });
                 return proto::failure();
@@ -593,9 +612,70 @@ impl Agent {
         proto::sign_response(&blob)
     }
 
+    /// Forward a signature to the key's device. The first use after the keys
+    /// lock asks the platform to do the key's `per_unlock` interaction (Touch
+    /// ID, PIN), like the device-key unlock of a software key; later ones
+    /// don't, until the next lock. The result is checked against the public
+    /// key, so a confused device can't make us hand out a bad signature.
+    fn sign_hardware(
+        &self,
+        key: &KeyInfo,
+        hw: &HardwareKey,
+        data: &[u8],
+        flags: u32,
+        reason: &str,
+    ) -> Result<Signature, String> {
+        let public = PublicKey::from_openssh(&key.public_key).map_err(|e| e.to_string())?;
+        let mut unlock = !self.state.lock().unwrap().hardware_unlocked.contains(&key.meta.id);
+        let mut hw = hw.clone();
+        if hw.sealed {
+            // Opening the handle is the unlock (Touch ID via the device key,
+            // or the session copy), exactly as for a software key.
+            hw.handle = self
+                .with_secret(&key.meta.id, reason, |plain| String::from_utf8(plain.to_vec()).ok())
+                .map_err(|_| "couldn't unlock the key".to_string())?;
+            unlock = false;
+        }
+        let request = HardwareSignRequest {
+            key_id: &key.meta.id,
+            key_name: &key.meta.name,
+            key: &hw,
+            algorithm: hardware::signature_algorithm(&public, flags),
+            data,
+            reason,
+            unlock,
+        };
+        let result = self.platform.hardware_sign(&request);
+        zeroize::Zeroize::zeroize(&mut hw.handle);
+        let raw = result.map_err(|e| match e {
+            HardwareError::Cancelled => "couldn't unlock the key".to_string(),
+            HardwareError::Unavailable(why) => format!("the key's device isn't available ({why})"),
+            HardwareError::Failed(why) => format!("{} couldn't sign: {why}", hw.kind.label()),
+        })?;
+        let signature = hardware::signature_from_device(&public, &raw).map_err(|e| e.to_string())?;
+        signature::Verifier::verify(&public, data, &signature)
+            .map_err(|_| format!("{} returned a signature that doesn't verify", hw.kind.label()))?;
+        self.state.lock().unwrap().hardware_unlocked.insert(key.meta.id.clone());
+        Ok(signature)
+    }
+
     /// Decrypt in hardware, use, drop. See [`State`].
     fn with_key<T>(&self, id: &str, reason: &str, f: impl FnOnce(&PrivateKey) -> T) -> Result<T, StoreError> {
+        self.with_secret(id, reason, |plain| {
+            let pem = std::str::from_utf8(plain).ok()?;
+            let key = PrivateKey::from_openssh(pem).ok()?;
+            Some(f(&key)) // key zeroized on drop
+        })
+    }
+
+    /// Decrypt `<id>.age` (an OpenSSH key, or a sealed hardware handle),
+    /// pass it to `f`, drop it. Uses the session copy if there is one (no
+    /// prompt); otherwise the device key (the Touch ID unlock), then keeps a
+    /// copy wrapped to the session key. `f` returns None if the plaintext is
+    /// unusable.
+    fn with_secret<T>(&self, id: &str, reason: &str, f: impl FnOnce(&[u8]) -> Option<T>) -> Result<T, StoreError> {
         let session_pk = self.platform.session_public_key();
+        let mut f = Some(f);
 
         if let Some(spk) = &session_pk {
             let wrapped = {
@@ -611,11 +691,12 @@ impl Agent {
                 match age::decrypt(&identity, &ct) {
                     Ok(plain) => {
                         let plain = zeroize::Zeroizing::new(plain);
-                        if let Ok(key) = std::str::from_utf8(&plain).map_err(|_| ()).and_then(|pem| {
-                            PrivateKey::from_openssh(pem).map_err(|_| ())
-                        }) {
-                            return Ok(f(&key)); // key zeroized on drop
+                        if let Some(out) = (f.take().unwrap())(&plain) {
+                            return Ok(out);
                         }
+                        // Unusable plaintext: `f` is spent, so don't retry.
+                        self.state.lock().unwrap().wrapped.remove(id);
+                        return Err(StoreError::Decrypt);
                     }
                     Err(e) => debug(&format!("session copy unusable ({e}); unlocking again")),
                 }
@@ -624,17 +705,14 @@ impl Agent {
         }
 
         // Device key: this is the Touch ID unlock.
-        let key = self.store.unlock(id, &self.device_identity(reason))?;
-        let out = f(&key);
+        let plain = self.store.decrypt(id, &self.device_identity(reason))?;
+        let out = (f.take().unwrap())(&plain).ok_or(StoreError::Decrypt)?;
         if let Some(spk) = session_pk {
-            let pem = key.to_openssh(ssh_key::LineEnding::LF);
-            if let Ok(pem) = pem {
-                match crate::hybrid::encrypt_to_device(&spk, pem.as_bytes()) {
-                    Ok(ct) => {
-                        self.state.lock().unwrap().wrapped.insert(id.to_string(), (spk, ct));
-                    }
-                    Err(e) => debug(&format!("couldn't wrap to session key: {e}")),
+            match crate::hybrid::encrypt_to_device(&spk, &plain) {
+                Ok(ct) => {
+                    self.state.lock().unwrap().wrapped.insert(id.to_string(), (spk, ct));
                 }
+                Err(e) => debug(&format!("couldn't wrap to session key: {e}")),
             }
         }
         Ok(out)
@@ -748,6 +826,85 @@ mod tests {
         agent.lock_all();
         assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
         assert_eq!(unlocks(&platform), 2, "locking drops the session copy");
+    }
+
+    /// An agent with one hardware key on the stand-in device.
+    fn hardware_agent(mode: ApproveMode, per_signature: bool) -> (Agent, Arc<SoftPlatform>, Vec<u8>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), mode));
+        let (point, hw) = platform.create_hardware_key(per_signature).unwrap();
+        let info = store.add_hardware("hw", "", "ecdsa-sha2-nistp256", &point, hw).unwrap();
+        let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        (agent, platform, blob, dir)
+    }
+
+    fn count(p: &SoftPlatform, prefix: &str) -> usize {
+        p.log.lock().unwrap().iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    #[test]
+    fn hardware_key_signs_through_the_platform_and_unlocks_once() {
+        let (agent, platform, blob, _dir) = hardware_agent(ApproveMode::AllowForSession, false);
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+
+        let request = sign_request(&blob);
+        for _ in 0..3 {
+            let answer = agent.handle(&mut conn, &request);
+            assert_eq!(answer[0], proto::SSH_AGENT_SIGN_RESPONSE);
+            // The answer is an SSH signature that verifies against the key.
+            let mut r = crate::wire::Reader::new(&answer[1..]);
+            let sig = Signature::try_from(r.string().unwrap()).unwrap();
+            assert_eq!(sig.algorithm().as_str(), "ecdsa-sha2-nistp256");
+            let pk = PublicKey::from_bytes(&blob).unwrap();
+            let Request::Sign { data, .. } = Request::parse(&request).unwrap() else { panic!() };
+            signature::Verifier::verify(&pk, &data, &sig).unwrap();
+        }
+        assert_eq!(count(&platform, "hw-sign"), 3);
+        // The handle is sealed: Touch ID (device key) once to open it, then
+        // the session copy; the device itself isn't asked to prompt.
+        assert_eq!(count(&platform, "unlock:"), 1, "Touch ID once, then remembered until the keys lock");
+        assert_eq!(count(&platform, "hw-unlock"), 0);
+
+        agent.lock_all();
+        assert_eq!(agent.handle(&mut conn, &request)[0], proto::SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(count(&platform, "unlock:"), 2, "locking asks again");
+    }
+
+    #[test]
+    fn hardware_key_that_checks_every_signature() {
+        let (agent, platform, blob, _dir) = hardware_agent(ApproveMode::AllowForSession, true);
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        for _ in 0..2 {
+            assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_SIGN_RESPONSE);
+        }
+        assert_eq!(count(&platform, "hw-unlock"), 2, "the device asks every time");
+        assert_eq!(count(&platform, "unlock:"), 0, "an unsealed handle needs no device-key unlock");
+    }
+
+    #[test]
+    fn unplugged_hardware_key_is_not_offered_or_used() {
+        let (agent, platform, blob, _dir) = hardware_agent(ApproveMode::AllowForSession, false);
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        let list = |agent: &Agent, conn: &mut Connection| agent.handle(conn, &[proto::SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(&list(&agent, &mut conn)[1..5], &1u32.to_be_bytes());
+
+        platform.hardware_present.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(&list(&agent, &mut conn)[1..5], &0u32.to_be_bytes());
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+        let denied = platform.log.lock().unwrap().iter().any(|l| l.contains("isn't available"));
+        assert!(denied, "the denial says why");
+    }
+
+    #[test]
+    fn cancelled_hardware_unlock_signs_nothing() {
+        // Deny mode: the approval prompt says no before the device is asked.
+        let (agent, platform, blob, _dir) = hardware_agent(ApproveMode::Deny, false);
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+        assert_eq!(count(&platform, "hw-sign"), 0);
     }
 
     fn caller(session: &str, app: &str, repo: Option<&str>) -> CallerInfo {

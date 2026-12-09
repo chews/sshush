@@ -41,6 +41,12 @@ struct KeyInfo: Codable, Identifiable, Hashable {
     var publicKey: String
     var publicKeyPath: String
     var usage: KeyUsage
+    /// Set for hardware-resident keys (Secure Enclave, later YubiKey).
+    var hardware: HardwareKeyRef?
+    /// False for hardware keys: they can never leave their device.
+    var exportable: Bool
+
+    var isHardware: Bool { hardware != nil }
 
     struct KeyUsage: Codable, Hashable {
         var lastUsed: UInt64?
@@ -52,6 +58,42 @@ struct KeyInfo: Codable, Identifiable, Hashable {
         a.id == b.id && a.name == b.name && a.policy == b.policy && a.usage == b.usage
     }
     func hash(into h: inout Hasher) { h.combine(id) }
+}
+
+/// Where a hardware-resident key lives (core: `hardware::HardwareKey`).
+struct HardwareKeyRef: Codable, Hashable {
+    /// "secure_enclave" (later "piv", "fido2").
+    var kind: String
+    /// Backend-defined reference; for the Secure Enclave, the key's base64
+    /// `dataRepresentation`. Empty in listings when `sealed`: the core keeps
+    /// it encrypted to the device key and fills it in only to sign.
+    var handle: String
+    /// Store the handle encrypted (Touch ID to open), for keys the device
+    /// itself doesn't gate on each use.
+    var sealed: Bool = false
+    var device: String?
+    var interaction: Interaction
+
+    /// Factors: "user_presence" | "pin" | "touch".
+    struct Interaction: Codable, Hashable {
+        /// Asked on first use after the keys lock, then remembered.
+        var perUnlock: [String]
+        /// The device asks on every signature.
+        var perSignature: [String]
+    }
+}
+
+/// What the core asks a hardware key to sign (`hardware_sign` in sshush.h).
+struct HardwareSignRequest: Codable {
+    var keyId: String
+    var keyName: String
+    var key: HardwareKeyRef
+    var algorithm: String
+    /// The full message; the device hashes it as `algorithm` says.
+    var data: Data
+    var reason: String
+    /// First use since the keys locked: do the key's per-unlock interaction.
+    var unlock: Bool
 }
 
 struct KeyMeta: Codable {
@@ -280,6 +322,11 @@ protocol CorePlatform: AnyObject {
     func sessionPublicKey() -> Data?
     /// Decapsulate with the session key; never prompts.
     func sessionDecapsulate(mlKemCiphertext: Data, p256Point: Data) throws -> (Data, Data)
+    /// Sign with a hardware-resident key; may block for Touch ID. Returns the
+    /// raw signature (ECDSA: r ‖ s).
+    func hardwareSign(_ request: HardwareSignRequest) throws -> Data
+    /// Whether a hardware key's device is here. Must be quick.
+    func hardwareAvailable(_ key: HardwareKeyRef) -> Bool
 }
 
 private func box(_ p: UnsafeMutableRawPointer?) -> CorePlatform {
@@ -345,6 +392,23 @@ private func makePlatform(_ boxed: UnsafeMutableRawPointer) -> SshushPlatform {
             } catch {
                 return -3
             }
+        },
+        hardware_sign: { ctx, json in
+            guard let json, let req = decodeJSON(json, as: HardwareSignRequest.self) else {
+                return strdup(HardwareKeyError.failed("unreadable request").json)
+            }
+            do {
+                let sig = try box(ctx).hardwareSign(req)
+                return strdup(#"{"signature":"\#(sig.base64EncodedString())"}"#)
+            } catch let e as HardwareKeyError {
+                return strdup(e.json)
+            } catch {
+                return strdup(HardwareKeyError.failed(error.localizedDescription).json)
+            }
+        },
+        hardware_available: { ctx, json in
+            guard let json, let key = decodeJSON(json, as: HardwareKeyRef.self) else { return false }
+            return box(ctx).hardwareAvailable(key)
         }
     )
 }
@@ -397,6 +461,22 @@ final class CoreAgent {
 
     func generateKey(name: String, comment: String) throws -> KeyInfo {
         try result(sshush_agent_generate_key(handle, name, comment))
+    }
+
+    /// Register a hardware key the app just created (see `HardwareKeys`).
+    func addHardwareKey(name: String, comment: String, algorithm: String, publicKey: Data,
+                        hardware: HardwareKeyRef) throws -> KeyInfo {
+        struct Request: Encodable {
+            var name: String
+            var comment: String
+            var algorithm: String
+            var publicKey: String
+            var hardware: HardwareKeyRef
+        }
+        let req = Request(name: name, comment: comment, algorithm: algorithm,
+                          publicKey: publicKey.base64EncodedString(), hardware: hardware)
+        let json = String(decoding: try encoder.encode(req), as: UTF8.self)
+        return try result(sshush_agent_add_hardware_key(handle, json))
     }
 
     /// Shows Touch ID.

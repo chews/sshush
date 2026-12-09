@@ -206,7 +206,7 @@ struct KeysPane: View {
                     ContentUnavailableView {
                         Label("No keys yet", systemImage: "key.horizontal")
                     } description: {
-                        Text("Create a new SSH key, or import one you already use (for example ~/.ssh/id_ed25519). Keys are kept encrypted to this Mac's Secure Enclave and only unlock with Touch ID.")
+                        Text("Create a new SSH key, or import one you already use (for example ~/.ssh/id_ed25519). Keys are kept encrypted to this Mac's Secure Enclave and only unlock with Touch ID, or can be made inside the Secure Enclave so they can never leave this Mac.")
                     } actions: {
                         Button("Create a New Key…") { newKey() }
                             .buttonStyle(.borderedProminent)
@@ -287,6 +287,7 @@ struct KeyDetail: View {
                 TextField("Name", text: $name)
                     .onSubmit { if name != key.name { model.rename(key, to: name) } }
                 LabeledContent("Type", value: key.algorithm)
+                LabeledContent("Stored", value: storage)
                 LabeledContent("Fingerprint") {
                     Text(key.fingerprint).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                 }
@@ -417,9 +418,15 @@ struct KeyDetail: View {
 
             Section {
                 HStack {
-                    Button("Export…") { model.export(key) }
+                    if key.exportable {
+                        Button("Export…") { model.export(key) }
+                    }
                     Spacer()
                     Button("Delete Key…", role: .destructive) { model.delete(key) }
+                }
+                if !key.exportable {
+                    Text("This key was made inside \(key.hardware?.device ?? "a hardware device") and can never leave it, so it can't be exported or backed up, only replaced. Add a second key to important servers in case this Mac is lost or erased.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if !key.exports.isEmpty {
                     Text("Exported \(key.exports.count) time\(key.exports.count == 1 ? "" : "s"), most recently \(Date(timeIntervalSince1970: TimeInterval(key.exports.last!.at)).formatted()).")
@@ -477,8 +484,17 @@ struct KeyDetail: View {
         return groups
     }
 
+    private var storage: String {
+        guard let hw = key.hardware else { return "Encrypted to this Mac's Secure Enclave (exportable)" }
+        let device = hw.kind == HardwareKeyKind.secureEnclave ? "In this Mac's Secure Enclave" : "On \(hw.device ?? "a hardware device")"
+        let touch = hw.interaction.perSignature.contains("user_presence")
+            ? "Touch ID for every signature" : "Touch ID once until the keys lock"
+        return "\(device), can't be exported. \(touch)."
+    }
+
     private var origin: String {
         let created = Date(timeIntervalSince1970: TimeInterval(key.createdAt)).formatted(date: .abbreviated, time: .omitted)
+        if key.isHardware { return "Created in SSHush, \(created)" }
         if let from = key.importedFrom {
             return "Imported from \((from as NSString).abbreviatingWithTildeInPath), \(created)"
         }

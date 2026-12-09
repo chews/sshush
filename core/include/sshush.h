@@ -48,6 +48,18 @@ typedef struct {
                                    const uint8_t *ml_kem_ct, size_t ml_kem_ct_len,
                                    const uint8_t *p256_point, size_t p256_point_len,
                                    uint8_t *out_ml_kem, uint8_t *out_p256);
+    // Sign with a hardware-resident key (Secure Enclave now; YubiKey next).
+    // request_json: {"key_id","key_name","key":HardwareKey,"algorithm",
+    // "data":base64 message (the device hashes it per algorithm),"reason",
+    // "unlock":bool (first use since the keys locked: do the key's
+    // per_unlock interaction, e.g. Touch ID, before signing)}.
+    // Returns JSON freed with free_string:
+    //   {"signature":"<base64 raw>"}  (ECDSA: r||s, each field-size big-endian)
+    // | {"error":"...","kind":"unavailable"|"cancelled"|"failed"}
+    char *(*hardware_sign)(void *ctx, const char *request_json);
+    // Whether a hardware key's device is present right now. key_json is a
+    // HardwareKey {"kind","handle","device","interaction"}. Must be quick.
+    bool (*hardware_available)(void *ctx, const char *key_json);
 } SshushPlatform;
 
 // device_public_key: ML-KEM-768 encapsulation key (1184 bytes) followed by
@@ -70,6 +82,13 @@ char *sshush_agent_import_openssh(const SshushAgent *agent, const char *pem,
                               const char *source);
 // New Ed25519 key; comment (may be NULL) goes in the public key.
 char *sshush_agent_generate_key(const SshushAgent *agent, const char *name, const char *comment);
+// Register a hardware-resident key the app created. request_json:
+// {"name","comment","algorithm":"ecdsa-sha2-nistp256","public_key":base64 SEC1 point,
+//  "hardware":{"kind":"secure_enclave","handle":"...","device":"...",
+//              "interaction":{"per_unlock":["user_presence"],"per_signature":[]}}}
+// Returns {"ok": KeyInfo}.
+char *sshush_agent_add_hardware_key(const SshushAgent *agent, const char *request_json);
+// Fails for hardware keys (KeyInfo.exportable == false).
 char *sshush_agent_export_openssh(const SshushAgent *agent, const char *key_id,
                               const char *passphrase);
 char *sshush_agent_delete_key(const SshushAgent *agent, const char *key_id);

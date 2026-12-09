@@ -348,7 +348,9 @@ mod tests {
                     ..Default::default()
                 },
                 exports: vec![],
+                hardware: None,
             },
+            exportable: true,
             public_key: "ssh-ed25519 AAAA".into(),
             public_key_path: format!("/Users/me/Library/Application Support/SSHush/store/keys/{id}.pub"),
             usage: Default::default(),

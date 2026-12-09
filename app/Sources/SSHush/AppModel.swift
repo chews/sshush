@@ -316,17 +316,22 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Asks for a name, creates an Ed25519 key, returns its id.
+    /// Asks for a name and a kind (portable Ed25519 or hardware-bound
+    /// Secure Enclave P-256), creates the key, returns its id.
     func generateKey() -> String? {
-        guard let agent,
-              let name = Prompts.text(
-                title: "New SSH key",
-                message: "A name to recognise it by, e.g. where you'll use it.",
-                placeholder: "Work laptop", confirm: "Create")
-        else { return nil }
+        guard let agent, let choice = Prompts.newKey() else { return nil }
         let host = ProcessInfo.processInfo.hostName.replacingOccurrences(of: ".local", with: "")
         do {
-            let info = try agent.generateKey(name: name, comment: "\(NSUserName())@\(host) (SSHush)")
+            let info: KeyInfo
+            switch choice.kind {
+            case .portable:
+                info = try agent.generateKey(name: choice.name, comment: "\(NSUserName())@\(host) (SSHush)")
+            case .secureEnclave(let everySignature):
+                let (publicKey, ref) = try EnclaveSigningKey.create(everySignature: everySignature)
+                info = try agent.addHardwareKey(
+                    name: choice.name, comment: "\(NSUserName())@\(host) (SSHush, Secure Enclave)",
+                    algorithm: EnclaveSigningKey.algorithm, publicKey: publicKey, hardware: ref)
+            }
             refresh()
             return info.id
         } catch {
@@ -360,7 +365,9 @@ final class AppModel: ObservableObject {
     func delete(_ key: KeyInfo) {
         guard Prompts.confirm(
             title: "Delete “\(key.name)”?",
-            message: "SSHush's encrypted copy will be removed. This can't be undone unless you have another copy of the key.",
+            message: key.isHardware
+                ? "The key lives only in this Mac's Secure Enclave, so it will be destroyed for good. Servers that use it will need a new key."
+                : "SSHush's encrypted copy will be removed. This can't be undone unless you have another copy of the key.",
             confirm: "Delete", destructive: true)
         else { return }
         if gitSigning.keyId == key.id { stopSigningCommits() }
@@ -368,6 +375,7 @@ final class AppModel: ObservableObject {
     }
 
     func export(_ key: KeyInfo) {
+        guard key.exportable else { return }  // hardware keys can't leave their device
         guard let agent,
               let pass = Prompts.secureText(
                 title: "Export “\(key.name)”",
@@ -480,14 +488,28 @@ final class PlatformBridge: CorePlatform {
     static let maxSession: TimeInterval = 12 * 60 * 60
     /// Set once a key has been unlocked with Touch ID in this session.
     private var unlocked = false
+    /// When an unsealed hardware key was unlocked with Touch ID in this
+    /// session (sealed ones unlock through `decapsulate`, like software keys).
+    private var hardwareUnlockedAt: Date?
 
-    var isUnlocked: Bool { sessionLock.withLock { unlocked && liveSession() != nil } }
+    var isUnlocked: Bool {
+        sessionLock.withLock { (unlocked && liveSession() != nil) || liveHardwareUnlock() }
+    }
 
     func lock() {
         sessionLock.withLock {
             sessionKey = nil  // the Secure Enclave key is gone; wrapped copies are now unreadable
             unlocked = false
+            hardwareUnlockedAt = nil
         }
+    }
+
+    /// Call with sessionLock held.
+    private func liveHardwareUnlock() -> Bool {
+        guard let t = hardwareUnlockedAt else { return false }
+        if Date().timeIntervalSince(t) < Self.maxSession { return true }
+        hardwareUnlockedAt = nil
+        return false
     }
 
     /// Call with sessionLock held.
@@ -557,21 +579,53 @@ final class PlatformBridge: CorePlatform {
         return outcome.answer
     }
 
+    /// The context the approval prompt just authenticated on this thread, or
+    /// a fresh Touch ID prompt. Nil = cancelled / nobody can answer.
+    private func takeOrAskContext(reason: String) -> LAContext? {
+        let dict = Thread.current.threadDictionary
+        if let c = dict[Self.contextKey] as? LAContext {
+            dict.removeObject(forKey: Self.contextKey)
+            return c
+        }
+        guard Self.userCanAnswer() else { return nil }
+        let outcome = ApprovalPrompt.ask(.unlock(reason: reason), needsTouchID: true)
+        guard outcome.answer != .deny else { return nil }
+        return outcome.context
+    }
+
+    /// Hardware key signature. Sealed keys (the default) already had their
+    /// Touch ID unlock when the core opened the handle, so this doesn't
+    /// prompt. Otherwise Touch ID when the core says it's the first use since
+    /// the keys locked (`unlock`), or every time for keys whose Secure Enclave
+    /// ACL wants user presence on each signature.
+    func hardwareSign(_ request: HardwareSignRequest) throws -> Data {
+        let everySignature = request.key.interaction.perSignature.contains("user_presence")
+        let needsTouch = request.unlock || everySignature
+        var context: LAContext?
+        if needsTouch {
+            guard let c = takeOrAskContext(reason: request.reason) else { throw HardwareKeyError.cancelled }
+            context = c
+        } else {
+            Thread.current.threadDictionary.removeObject(forKey: Self.contextKey)
+        }
+        defer { context?.invalidate() }  // one use; nothing long-lived
+        let signature = try HardwareKeys.sign(request, context: context)
+        if needsTouch {
+            sessionLock.withLock { hardwareUnlockedAt = Date() }
+            DispatchQueue.main.async { [weak self] in self?.model?.refresh() }
+        }
+        return signature
+    }
+
+    func hardwareAvailable(_ key: HardwareKeyRef) -> Bool { HardwareKeys.isAvailable(key) }
+
     /// Device-key decapsulation: the Touch ID unlock. Only happens when there's
     /// no session copy of the key yet (first use after locking, or exports).
     func decapsulate(mlKemCiphertext: Data, p256Point: Data, reason: String) throws -> (Data, Data) {
         guard let device else { throw DeviceKeyError.failed("no device key") }
-        let dict = Thread.current.threadDictionary
-        var context = dict[Self.contextKey] as? LAContext
-        dict.removeObject(forKey: Self.contextKey)
-        if context == nil {
-            guard Self.userCanAnswer() else { throw DeviceKeyError.cancelled }
-            let outcome = ApprovalPrompt.ask(.unlock(reason: reason), needsTouchID: true)
-            guard outcome.answer != .deny, let c = outcome.context else { throw DeviceKeyError.cancelled }
-            context = c
-        }
-        defer { context?.invalidate() }  // one use; nothing long-lived
-        let secrets = try device.decapsulate(mlKemCiphertext: mlKemCiphertext, p256Point: p256Point, context: context!)
+        guard let context = takeOrAskContext(reason: reason) else { throw DeviceKeyError.cancelled }
+        defer { context.invalidate() }  // one use; nothing long-lived
+        let secrets = try device.decapsulate(mlKemCiphertext: mlKemCiphertext, p256Point: p256Point, context: context)
         sessionLock.withLock { unlocked = true }
         DispatchQueue.main.async { [weak self] in self?.model?.refresh() }
         return secrets

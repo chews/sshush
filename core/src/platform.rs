@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::classify::Operation;
+use crate::hardware::{HardwareError, HardwareKey, HardwareSignRequest};
 use crate::hybrid::{DeviceDecapsulator, DevicePublicKey, SharedSecrets};
 pub use crate::repo::RepoRef;
 
@@ -221,6 +222,23 @@ pub trait Platform: DeviceDecapsulator + Send + Sync {
     /// Decapsulate with the session key (no prompt).
     fn session_decapsulate(&self, _ct_pq: &[u8], _ct_t: &[u8]) -> Result<SharedSecrets, String> {
         Err("no session key".into())
+    }
+
+    /// Sign with a hardware-resident key (see [`crate::hardware`]). Returns
+    /// the device's raw signature (`hardware::signature_from_device` says
+    /// the format). Dispatches on `request.key.kind`. Called without core
+    /// locks held; may block for Touch ID or a PIN.
+    fn hardware_sign(&self, _request: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareError> {
+        Err(HardwareError::Unavailable("this platform has no hardware keys".into()))
+    }
+
+    /// Whether the key's device is there right now (a YubiKey plugged in).
+    /// Unavailable keys aren't offered to ssh. Must be quick: called while
+    /// listing identities.
+    /// For a `sealed` key `key.handle` is empty here (it's only decrypted to
+    /// sign), so check the device, not the handle.
+    fn hardware_available(&self, _key: &HardwareKey) -> bool {
+        true
     }
 
     fn caller_info(&self, peer: Peer) -> CallerInfo;
