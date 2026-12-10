@@ -10,9 +10,12 @@ use ssh_key::encoding::Encode;
 use ssh_key::{HashAlg, PrivateKey, PublicKey, Signature};
 
 use crate::classify::{self, Operation};
-use crate::hardware::{self, HardwareError, HardwareKey, HardwareSignRequest, KeyBackend};
+use crate::hardware::{self, Factor, HardwareError, HardwareKey, HardwareSignRequest, KeyBackend};
 use crate::hybrid::{DeviceDecapsulator, DeviceIdentity, DevicePublicKey, SharedSecrets};
-use crate::platform::{Approval, ApprovalRequest, CallerInfo, Destination, Event, Grant, Peer, Platform, Who};
+use crate::platform::{
+    Approval, ApprovalRequest, CallerInfo, Destination, DeviceRequest, Event, Grant, Peer, Platform, SecretRequest,
+    Who,
+};
 use crate::policy::{self, Decision, DestinationInput, PolicyInput};
 use crate::procinfo;
 use crate::proto::{self, Request};
@@ -55,6 +58,9 @@ struct State {
     /// interaction (Touch ID, PIN) is done. The hardware counterpart of
     /// `wrapped`.
     hardware_unlocked: std::collections::HashSet<String>,
+    /// Key id → why the PIN typed last time didn't work, for the next PIN
+    /// prompt ("wrong PIN, 2 tries left").
+    secret_errors: HashMap<String, String>,
 }
 
 /// Lets the session key act as an age identity.
@@ -66,8 +72,16 @@ impl DeviceDecapsulator for SessionDecapsulator<'_> {
     }
 }
 
-#[derive(Default)]
-pub struct AgentConfig {}
+pub struct AgentConfig {
+    /// How long a signature waits for an unplugged YubiKey to be plugged in.
+    pub device_wait: Duration,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self { device_wait: Duration::from_secs(60) }
+    }
+}
 
 /// At most this many requests wait for a prompt at once (prompts are shown
 /// one at a time); more are denied straight away.
@@ -134,10 +148,11 @@ pub struct Agent {
     store: Store,
     device: DevicePublicKey,
     platform: Arc<dyn Platform>,
-    #[allow(dead_code)]
     config: AgentConfig,
     state: Mutex<State>,
     prompts: Mutex<PromptGuard>,
+    /// Bumped by `cancel_device_wait`: waits that started before give up.
+    device_wait_generation: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -239,6 +254,7 @@ impl Agent {
             config,
             state: Mutex::new(State::default()),
             prompts: Mutex::new(PromptGuard::default()),
+            device_wait_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -261,6 +277,7 @@ impl Agent {
         s.approvals.clear();
         s.wrapped.clear();
         s.hardware_unlocked.clear();
+        s.secret_errors.clear();
         drop(s);
         self.platform.notify(&Event::Locked);
     }
@@ -406,6 +423,9 @@ impl Agent {
         };
         let destination = conn.bindings.last().map(|b| b.host_key_fingerprint.clone());
         let mut answer = vec![];
+        // Keys whose YubiKey isn't plugged in go last: other keys get tried
+        // first, and signing with one of these asks to plug it in.
+        let mut unplugged = vec![];
         for k in &keys {
             // When we know the server, only offer keys that may be used for it.
             // This also keeps ssh under the server's MaxAuthTries.
@@ -415,18 +435,31 @@ impl Agent {
                     continue;
                 }
             }
-            // Don't offer a key whose device isn't plugged in.
+            let mut missing = false;
             if let KeyBackend::Hardware(hw) = k.meta.backend() {
                 if !self.platform.hardware_available(hw) {
-                    continue;
+                    // A missing removable key is still offered when it's
+                    // clearly the one for the job: local signing (no server)
+                    // or a server it's assigned to. Not to every server, or
+                    // each login would ask to plug in the YubiKey.
+                    let wanted = match &destination {
+                        None => true,
+                        Some(fp) => k.meta.policy.hosts.iter().any(|h| &h.host_key_fingerprint == fp),
+                    };
+                    if !hw.kind.removable() || !wanted {
+                        continue;
+                    }
+                    missing = true;
                 }
             }
             if let Ok(pk) = PublicKey::from_openssh(&k.public_key) {
                 if let Ok(blob) = pk.key_data().encode_vec() {
-                    answer.push((blob, k.meta.name.clone()));
+                    let entry = (blob, k.meta.name.clone());
+                    if missing { unplugged.push(entry) } else { answer.push(entry) }
                 }
             }
         }
+        answer.extend(unplugged);
         proto::identities_answer(&answer)
     }
 
@@ -528,6 +561,8 @@ impl Agent {
                     key_id: key.meta.id.clone(),
                     key_name: key.meta.name.clone(),
                     key_fingerprint: key.meta.fingerprint.clone(),
+                    key_hardware: key.meta.hardware.as_ref().map(|h| h.kind),
+                    key_device: key.meta.hardware.as_ref().and_then(|h| h.device.clone()),
                     operation: operation.clone(),
                     destination: destination.clone(),
                     caller: caller.clone(),
@@ -567,7 +602,14 @@ impl Agent {
                 Ok(Ok(sig)) => Ok(sig),
                 _ => Err("couldn't unlock the key".to_string()),
             },
-            KeyBackend::Hardware(hw) => self.sign_hardware(&key, hw, data, flags, &reason),
+            KeyBackend::Hardware(hw) => {
+                let request = DeviceRequest {
+                    operation: operation.clone(),
+                    destination: destination.clone(),
+                    caller: caller.clone(),
+                };
+                self.sign_hardware(&key, hw, data, flags, &reason, &request)
+            }
         };
         let signature = match signed {
             Ok(sig) => sig,
@@ -624,32 +666,87 @@ impl Agent {
         data: &[u8],
         flags: u32,
         reason: &str,
+        context: &DeviceRequest,
     ) -> Result<Signature, String> {
         let public = PublicKey::from_openssh(&key.public_key).map_err(|e| e.to_string())?;
+        if hw.secret_rejected {
+            return Err(format!(
+                "{} refused the saved PIN; enter it again in SSHush (Keys → “{}”)",
+                hw.kind.label(),
+                key.meta.name
+            ));
+        }
+        let device = hw.device.clone().unwrap_or_else(|| hw.kind.label().to_string());
         let mut unlock = !self.state.lock().unwrap().hardware_unlocked.contains(&key.meta.id);
-        let mut hw = hw.clone();
-        if hw.sealed {
-            // Opening the handle is the unlock (Touch ID via the device key,
-            // or the session copy), exactly as for a software key.
-            hw.handle = self
-                .with_secret(&key.meta.id, reason, |plain| String::from_utf8(plain.to_vec()).ok())
-                .map_err(|_| "couldn't unlock the key".to_string())?;
+        let mut secret = None;
+        // "Ask for the PIN each session": typed once per unlock, kept only
+        // as a session-key copy (saved below, once the device accepts it).
+        let asked = !hw.sealed && hw.interaction.per_unlock.contains(&Factor::Pin);
+        if asked {
+            secret = Some(self.asked_secret(key, &device, reason, context)?);
             unlock = false;
+        } else if hw.sealed {
+            // Opening the secret is the unlock (Touch ID via the device key,
+            // or the session copy), exactly as for a software key. Done
+            // before waiting for an unplugged device: the approval prompt's
+            // Touch ID is reused for it, and doesn't last while the user goes
+            // looking for their YubiKey.
+            secret = Some(zeroize::Zeroizing::new(
+                self.with_secret(&key.meta.id, reason, |plain| String::from_utf8(plain.to_vec()).ok())
+                    .map_err(|_| "couldn't unlock the key".to_string())?,
+            ));
+            unlock = false;
+        }
+        if hw.kind.removable() && !self.platform.hardware_available(hw) {
+            self.wait_for_device(&key.meta.name, hw, &device, context)?;
         }
         let request = HardwareSignRequest {
             key_id: &key.meta.id,
             key_name: &key.meta.name,
-            key: &hw,
+            key: hw,
             algorithm: hardware::signature_algorithm(&public, flags),
             data,
             reason,
             unlock,
+            secret: secret.as_ref().map(|s| s.as_str()),
         };
+        // The device waits for a touch: say so (the app shows a hint).
+        let touch = hw.interaction.per_signature.contains(&Factor::Touch);
+        if touch {
+            self.platform.notify(&Event::TouchDevice {
+                key_name: key.meta.name.clone(),
+                device: device.clone(),
+                request: context.clone(),
+            });
+        }
         let result = self.platform.hardware_sign(&request);
-        zeroize::Zeroize::zeroize(&mut hw.handle);
+        if asked && result.is_ok() {
+            if let Some(pin) = &secret {
+                self.keep_session_copy(&key.meta.id, pin.as_bytes());
+            }
+        }
+        drop(secret);
+        if touch {
+            self.platform.notify(&Event::TouchDone { key_name: key.meta.name.clone() });
+        }
         let raw = result.map_err(|e| match e {
             HardwareError::Cancelled => "couldn't unlock the key".to_string(),
             HardwareError::Unavailable(why) => format!("the key's device isn't available ({why})"),
+            HardwareError::SecretRejected(why) if asked => {
+                // Not saved anywhere: the next signature asks again, saying why.
+                let mut s = self.state.lock().unwrap();
+                s.wrapped.remove(&key.meta.id);
+                s.secret_errors.insert(key.meta.id.clone(), why.clone());
+                format!("{device} refused the PIN ({why})")
+            }
+            HardwareError::SecretRejected(why) => {
+                // Never try a wrong PIN twice: the YubiKey locks after three.
+                self.state.lock().unwrap().wrapped.remove(&key.meta.id);
+                if let Err(e) = self.store.mark_secret_rejected(&key.meta.id) {
+                    debug(&format!("couldn't mark the PIN rejected: {e}"));
+                }
+                format!("{device} refused the saved PIN ({why}); enter it again in SSHush")
+            }
             HardwareError::Failed(why) => format!("{} couldn't sign: {why}", hw.kind.label()),
         })?;
         let signature = hardware::signature_from_device(&public, &raw).map_err(|e| e.to_string())?;
@@ -657,6 +754,77 @@ impl Agent {
             .map_err(|_| format!("{} returned a signature that doesn't verify", hw.kind.label()))?;
         self.state.lock().unwrap().hardware_unlocked.insert(key.meta.id.clone());
         Ok(signature)
+    }
+
+    /// The PIN of a key set to "ask each session": the session copy if it
+    /// was typed since the keys locked, else a prompt.
+    fn asked_secret(
+        &self,
+        key: &KeyInfo,
+        device: &str,
+        reason: &str,
+        context: &DeviceRequest,
+    ) -> Result<zeroize::Zeroizing<String>, String> {
+        if let Some(plain) = self.session_copy(&key.meta.id) {
+            if let Ok(pin) = std::str::from_utf8(&plain) {
+                return Ok(zeroize::Zeroizing::new(pin.to_string()));
+            }
+        }
+        let previous_error = self.state.lock().unwrap().secret_errors.remove(&key.meta.id);
+        let request = SecretRequest {
+            key_id: key.meta.id.clone(),
+            key_name: key.meta.name.clone(),
+            device: device.to_string(),
+            reason: reason.to_string(),
+            previous_error,
+            request: context.clone(),
+        };
+        self.platform.ask_secret(&request).ok_or_else(|| "no PIN entered".to_string())
+    }
+
+    /// Ask the user to plug in the key's device and wait for it, up to
+    /// `config.device_wait` or until [`Agent::cancel_device_wait`].
+    fn wait_for_device(
+        &self,
+        key_name: &str,
+        hw: &HardwareKey,
+        device: &str,
+        context: &DeviceRequest,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let generation = self.device_wait_generation.load(Ordering::SeqCst);
+        self.platform.notify(&Event::PlugInDevice {
+            key_name: key_name.to_string(),
+            device: device.to_string(),
+            request: context.clone(),
+        });
+        let deadline = Instant::now() + self.config.device_wait;
+        let outcome = loop {
+            if self.platform.hardware_available(hw) {
+                break Ok(());
+            }
+            if self.device_wait_generation.load(Ordering::SeqCst) != generation {
+                break Err(format!("cancelled while waiting for {device}"));
+            }
+            if Instant::now() >= deadline {
+                break Err(format!("{device} wasn't plugged in"));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        self.platform.notify(&Event::PlugInDone { key_name: key_name.to_string() });
+        outcome
+    }
+
+    /// The user cancelled "Plug in your YubiKey": stop every signature
+    /// waiting for a device.
+    pub fn cancel_device_wait(&self) {
+        self.device_wait_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A sealed hardware secret changed (YubiKey PIN entered again): forget
+    /// the session copy of the old one.
+    pub fn forget_secret(&self, id: &str) {
+        self.state.lock().unwrap().wrapped.remove(id);
     }
 
     /// Decrypt in hardware, use, drop. See [`State`].
@@ -674,48 +842,54 @@ impl Agent {
     /// copy wrapped to the session key. `f` returns None if the plaintext is
     /// unusable.
     fn with_secret<T>(&self, id: &str, reason: &str, f: impl FnOnce(&[u8]) -> Option<T>) -> Result<T, StoreError> {
-        let session_pk = self.platform.session_public_key();
-        let mut f = Some(f);
-
-        if let Some(spk) = &session_pk {
-            let wrapped = {
-                let s = self.state.lock().unwrap();
-                s.wrapped.get(id).filter(|(pk, _)| pk == spk).map(|(_, ct)| ct.clone())
-            };
-            if let Some(ct) = wrapped {
-                let identity = DeviceIdentity {
-                    public: spk.clone(),
-                    decapsulator: &SessionDecapsulator(self.platform.as_ref()),
-                    reason: String::new(),
-                };
-                match age::decrypt(&identity, &ct) {
-                    Ok(plain) => {
-                        let plain = zeroize::Zeroizing::new(plain);
-                        if let Some(out) = (f.take().unwrap())(&plain) {
-                            return Ok(out);
-                        }
-                        // Unusable plaintext: `f` is spent, so don't retry.
-                        self.state.lock().unwrap().wrapped.remove(id);
-                        return Err(StoreError::Decrypt);
-                    }
-                    Err(e) => debug(&format!("session copy unusable ({e}); unlocking again")),
+        if let Some(plain) = self.session_copy(id) {
+            return match f(&plain) {
+                Some(out) => Ok(out),
+                None => {
+                    // Unusable plaintext: `f` is spent, so don't retry.
+                    self.state.lock().unwrap().wrapped.remove(id);
+                    Err(StoreError::Decrypt)
                 }
-                self.state.lock().unwrap().wrapped.remove(id);
-            }
+            };
         }
-
         // Device key: this is the Touch ID unlock.
         let plain = self.store.decrypt(id, &self.device_identity(reason))?;
-        let out = (f.take().unwrap())(&plain).ok_or(StoreError::Decrypt)?;
-        if let Some(spk) = session_pk {
-            match crate::hybrid::encrypt_to_device(&spk, &plain) {
-                Ok(ct) => {
-                    self.state.lock().unwrap().wrapped.insert(id.to_string(), (spk, ct));
-                }
-                Err(e) => debug(&format!("couldn't wrap to session key: {e}")),
+        let out = f(&plain).ok_or(StoreError::Decrypt)?;
+        self.keep_session_copy(id, &plain);
+        Ok(out)
+    }
+
+    /// The session-key copy of a key's secret, if there is one (no prompt).
+    fn session_copy(&self, id: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let spk = self.platform.session_public_key()?;
+        let ct = {
+            let s = self.state.lock().unwrap();
+            s.wrapped.get(id).filter(|(pk, _)| pk == &spk).map(|(_, ct)| ct.clone())
+        }?;
+        let identity = DeviceIdentity {
+            public: spk,
+            decapsulator: &SessionDecapsulator(self.platform.as_ref()),
+            reason: String::new(),
+        };
+        match age::decrypt(&identity, &ct) {
+            Ok(plain) => Some(zeroize::Zeroizing::new(plain)),
+            Err(e) => {
+                debug(&format!("session copy unusable ({e}); unlocking again"));
+                self.state.lock().unwrap().wrapped.remove(id);
+                None
             }
         }
-        Ok(out)
+    }
+
+    /// Keep `plain` wrapped to the session key until the keys lock.
+    fn keep_session_copy(&self, id: &str, plain: &[u8]) {
+        let Some(spk) = self.platform.session_public_key() else { return };
+        match crate::hybrid::encrypt_to_device(&spk, plain) {
+            Ok(ct) => {
+                self.state.lock().unwrap().wrapped.insert(id.to_string(), (spk, ct));
+            }
+            Err(e) => debug(&format!("couldn't wrap to session key: {e}")),
+        }
     }
 
     /// Fingerprint helper for callers that only have a public key.
@@ -757,6 +931,7 @@ fn management_name(kind: u8) -> &'static str {
 mod tests {
     use super::*;
     use crate::hybrid::software::SoftwareDevice;
+    use crate::hardware::HardwareKind;
     use crate::softplatform::{ApproveMode, SoftPlatform};
     use crate::wire::Writer;
 
@@ -835,7 +1010,7 @@ mod tests {
         let store = Store::open(dir.path(), device.public_key()).unwrap();
         let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), mode));
         let (point, hw) = platform.create_hardware_key(per_signature).unwrap();
-        let info = store.add_hardware("hw", "", "ecdsa-sha2-nistp256", &point, hw).unwrap();
+        let info = store.add_hardware("hw", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap();
         let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
         let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
         (agent, platform, blob, dir)
@@ -874,6 +1049,91 @@ mod tests {
     }
 
     #[test]
+    fn piv_style_key_uses_the_sealed_pin_and_never_retries_a_wrong_one() {
+        // A key whose handle names the slot and whose sealed secret is a PIN.
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
+        let (point, mut hw) = platform.create_hardware_key(false).unwrap();
+        hw.interaction.per_signature = vec![Factor::Touch];
+        *platform.pin.lock().unwrap() = Some("123456".into());
+        let info = store.add_hardware("yk", "", "ecdsa-sha2-nistp256", &point, hw.clone(), Some("123456")).unwrap();
+        assert_eq!(info.meta.hardware.as_ref().unwrap().handle, hw.handle, "the handle stays readable");
+        let id = info.meta.id.clone();
+        let blob = store.public_key(&id).unwrap().key_data().encode_vec().unwrap();
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+
+        for _ in 0..2 {
+            assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_SIGN_RESPONSE);
+        }
+        assert_eq!(count(&platform, "unlock:"), 1, "the PIN is opened with Touch ID once");
+        assert_eq!(count(&platform, "hw-pin"), 2, "and given to the device every time");
+        let touches: Vec<String> =
+            platform.log.lock().unwrap().iter().filter(|l| l.contains("touch_device")).cloned().collect();
+        assert_eq!(touches.len(), 2, "the app is told to show the touch hint");
+        // With what it's for, so the hint can say who's asking.
+        let event: serde_json::Value = serde_json::from_str(&touches[0]).unwrap();
+        assert_eq!(event["operation"]["kind"], "sshsig");
+        assert!(event["caller"]["pid"].is_number());
+
+        // The PIN was changed elsewhere: one refusal, then no more tries.
+        *platform.pin.lock().unwrap() = Some("654321".into());
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+        assert_eq!(count(&platform, "hw-pin"), 3);
+        assert!(agent.store().meta(&id).unwrap().hardware.unwrap().secret_rejected);
+        for _ in 0..3 {
+            assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+        }
+        assert_eq!(count(&platform, "hw-pin"), 3, "a refused PIN is never sent again");
+
+        // Entering the new PIN clears it.
+        agent.forget_secret(&id);
+        let info = agent.store().set_hardware_secret(&id, "654321").unwrap();
+        assert!(!info.meta.hardware.unwrap().secret_rejected);
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(count(&platform, "hw-pin"), 4);
+    }
+
+    #[test]
+    fn pin_asked_each_session_is_kept_in_memory_only_once_it_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
+        let (point, mut hw) = platform.create_hardware_key(false).unwrap();
+        // "Ask for the PIN each session": nothing sealed, PIN per unlock.
+        hw.sealed = false;
+        hw.interaction.per_unlock = vec![Factor::Pin];
+        *platform.pin.lock().unwrap() = Some("123456".into());
+        let info = store.add_hardware("yk", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap();
+        let id = info.meta.id.clone();
+        assert!(!dir.path().join("keys").join(format!("{id}.age")).exists(), "no PIN on disk");
+        let blob = store.public_key(&id).unwrap().key_data().encode_vec().unwrap();
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        let sign = |conn: &mut Connection| agent.handle(conn, &sign_request(&blob))[0];
+
+        // Cancelled: nothing signed, nothing remembered.
+        assert_eq!(sign(&mut conn), proto::SSH_AGENT_FAILURE);
+        // A typo: refused, not kept, and the next prompt says why.
+        *platform.typed_pin.lock().unwrap() = Some("000000".into());
+        assert_eq!(sign(&mut conn), proto::SSH_AGENT_FAILURE);
+        assert!(!agent.store().meta(&id).unwrap().hardware.unwrap().secret_rejected, "nothing saved to mark");
+        *platform.typed_pin.lock().unwrap() = Some("123456".into());
+        assert_eq!(sign(&mut conn), proto::SSH_AGENT_SIGN_RESPONSE);
+        assert!(platform.log.lock().unwrap().iter().any(|l| l == "ask-pin: wrong PIN"));
+        // Then no more prompts until the keys lock.
+        assert_eq!(sign(&mut conn), proto::SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(count(&platform, "ask-pin"), 3);
+        assert_eq!(count(&platform, "unlock:"), 0, "no Touch ID unlock: there's nothing sealed");
+        agent.lock_all();
+        assert_eq!(sign(&mut conn), proto::SSH_AGENT_SIGN_RESPONSE);
+        assert_eq!(count(&platform, "ask-pin"), 4, "locking forgets it");
+    }
+
+    #[test]
     fn hardware_key_that_checks_every_signature() {
         let (agent, platform, blob, _dir) = hardware_agent(ApproveMode::AllowForSession, true);
         let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
@@ -896,6 +1156,73 @@ mod tests {
         assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
         let denied = platform.log.lock().unwrap().iter().any(|l| l.contains("isn't available"));
         assert!(denied, "the denial says why");
+    }
+
+    /// A key on a stand-in YubiKey that's unplugged, and an agent that waits
+    /// `wait` for it.
+    fn unplugged_token_agent(wait: Duration) -> (Arc<Agent>, Arc<SoftPlatform>, Vec<u8>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
+        let (point, mut hw) = platform.create_hardware_key(false).unwrap();
+        hw.kind = HardwareKind::SoftwareTestToken;
+        let info = store.add_hardware("yk", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap();
+        store.generate("soft", "").unwrap();
+        let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
+        platform.hardware_present.store(false, std::sync::atomic::Ordering::Relaxed);
+        let agent = Arc::new(Agent::new(store, device.public_key(), platform.clone(), AgentConfig { device_wait: wait }));
+        (agent, platform, blob, dir)
+    }
+
+    fn events(p: &SoftPlatform, name: &str) -> usize {
+        p.log.lock().unwrap().iter().filter(|l| l.contains(&format!("\"event\":\"{name}\""))).count()
+    }
+
+    #[test]
+    fn unplugged_yubikey_is_offered_last_and_signing_waits_for_it() {
+        let (agent, platform, blob, _dir) = unplugged_token_agent(Duration::from_secs(10));
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        // Still listed (no server: local signing), after the software key.
+        let list = agent.handle(&mut conn, &[proto::SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(&list[1..5], &2u32.to_be_bytes());
+        let mut r = crate::wire::Reader::new(&list[5..]);
+        let (_first, _) = (r.string().unwrap(), r.string().unwrap());
+        assert_eq!(r.string().unwrap(), blob.as_slice(), "the unplugged key comes last");
+
+        // Plugged in while waiting: the signature goes through.
+        let p = platform.clone();
+        let plug = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            p.hardware_present.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_SIGN_RESPONSE);
+        plug.join().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert_eq!((events(&platform, "plug_in_device"), events(&platform, "plug_in_done")), (1, 1));
+    }
+
+    #[test]
+    fn waiting_for_a_yubikey_times_out_or_is_cancelled() {
+        let (agent, platform, blob, _dir) = unplugged_token_agent(Duration::from_millis(600));
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+        assert!(platform.log.lock().unwrap().iter().any(|l| l.contains("wasn't plugged in")));
+        assert_eq!(count(&platform, "hw-sign"), 0);
+
+        let (agent, platform, blob, _dir) = unplugged_token_agent(Duration::from_secs(30));
+        let a = agent.clone();
+        let cancel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            a.cancel_device_wait();
+        });
+        let started = Instant::now();
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+        cancel.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "Cancel stops the wait");
+        assert_eq!(events(&platform, "plug_in_done"), 1);
     }
 
     #[test]

@@ -62,15 +62,18 @@ struct KeyInfo: Codable, Identifiable, Hashable {
 
 /// Where a hardware-resident key lives (core: `hardware::HardwareKey`).
 struct HardwareKeyRef: Codable, Hashable {
-    /// "secure_enclave" (later "piv", "fido2").
+    /// "secure_enclave" or "piv" (later "fido2").
     var kind: String
     /// Backend-defined reference; for the Secure Enclave, the key's base64
     /// `dataRepresentation`. Empty in listings when `sealed`: the core keeps
     /// it encrypted to the device key and fills it in only to sign.
     var handle: String
-    /// Store the handle encrypted (Touch ID to open), for keys the device
-    /// itself doesn't gate on each use.
+    /// The key has a sealed secret (Touch ID to open): the Secure Enclave
+    /// blob, or a YubiKey PIN.
     var sealed: Bool = false
+    /// The YubiKey refused the saved PIN; SSHush won't use it until it's
+    /// entered again.
+    var secretRejected: Bool?
     var device: String?
     var interaction: Interaction
 
@@ -94,6 +97,52 @@ struct HardwareSignRequest: Codable {
     var reason: String
     /// First use since the keys locked: do the key's per-unlock interaction.
     var unlock: Bool
+    /// The decrypted sealed secret; for the Secure Enclave, the key's blob.
+    var secret: String?
+}
+
+/// What the core asks `askSecret` for (core: `platform::SecretRequest`).
+struct SecretRequest: Codable {
+    var keyId: String
+    var keyName: String
+    /// e.g. "YubiKey 5 (12345678)".
+    var device: String
+    /// "use your SSH key “x” to sign a git commit".
+    var reason: String
+    /// Why the last PIN didn't work, e.g. "wrong PIN (2 tries left …)".
+    var previousError: String?
+    var operation: Operation?
+    var destination: Destination?
+    var caller: CallerInfo?
+}
+
+/// A plugged-in YubiKey (core: `piv::CardInfo`).
+struct PivCard: Codable {
+    var serial: UInt32
+    var version: String
+    var reader: String
+    /// e.g. "YubiKey 5 (12345678)".
+    var label: String
+    var slots: [PivSlot]
+    var pinRetries: UInt8?
+}
+
+struct PivSlot: Codable {
+    /// e.g. "9a".
+    var slot: String
+    var label: String
+    /// "ecc_p256" | "ecc_p384" | "ed25519" | "rsa" | "other"
+    var algorithm: String
+    /// Nil if SSHush can't use the key.
+    var sshAlgorithm: String?
+    var publicKey: String
+    var pinPolicy: String   // never | once | always
+    var touchPolicy: String // never | always | cached
+    var policiesKnown: Bool
+
+    var algorithmLabel: String {
+        ["ecc_p256": "P-256", "ecc_p384": "P-384", "ed25519": "Ed25519", "rsa": "RSA"][algorithm] ?? algorithm
+    }
 }
 
 struct KeyMeta: Codable {
@@ -159,6 +208,28 @@ struct ProcessEntry: Codable, Hashable {
     var commandLine: String {
         args.isEmpty ? name : args.map { $0.contains(" ") ? "'\($0)'" : $0 }.joined(separator: " ")
     }
+
+    /// The command name without its directory (`git`, not
+    /// `/opt/homebrew/bin/git`).
+    var commandName: String {
+        args.first.map { ($0 as NSString).lastPathComponent } ?? name
+    }
+
+    /// `commandLine` for display: the program by name, paths under the home
+    /// folder as `~/…`.
+    var shortCommandLine: String {
+        guard !args.isEmpty else { return name }
+        return ([commandName] + args.dropFirst().map { arg in
+            let a = arg.hasPrefix("/") ? (arg as NSString).abbreviatingWithTildeInPath : arg
+            return a.contains(" ") ? "'\(a)'" : a
+        }).joined(separator: " ")
+    }
+
+    /// Everything after the program name, as in `shortCommandLine`.
+    var shortArguments: String {
+        let line = shortCommandLine
+        return line.count > commandName.count ? String(line.dropFirst(commandName.count + 1)) : ""
+    }
 }
 
 struct Operation: Codable {
@@ -177,13 +248,19 @@ struct ApprovalRequest: Codable {
     var keyId: String
     var keyName: String
     var keyFingerprint: String
+    /// Nil for a key SSHush holds; else `HardwareKeyKind` ("piv", …).
+    var keyHardware: String?
+    var keyDevice: String?
     var operation: Operation
     var destination: Destination?
     var caller: CallerInfo
 }
 
 struct CoreEvent: Codable {
-    var event: String           // signed | denied | refused | locked
+    // signed | denied | refused | locked | touch_device | touch_done | plug_in_device | plug_in_done
+    var event: String
+    /// For "touch_device" / "plug_in_device": e.g. "YubiKey 5 (12345678)".
+    var device: String?
     var keyName: String?
     var operation: Operation?
     var destination: Destination?
@@ -327,6 +404,9 @@ protocol CorePlatform: AnyObject {
     func hardwareSign(_ request: HardwareSignRequest) throws -> Data
     /// Whether a hardware key's device is here. Must be quick.
     func hardwareAvailable(_ key: HardwareKeyRef) -> Bool
+    /// Ask for a YubiKey key's PIN (keys set to "ask each session"). Called
+    /// on a connection thread; blocks for the prompt. Nil = cancelled.
+    func askSecret(_ request: SecretRequest) -> String?
 }
 
 private func box(_ p: UnsafeMutableRawPointer?) -> CorePlatform {
@@ -409,6 +489,12 @@ private func makePlatform(_ boxed: UnsafeMutableRawPointer) -> SshushPlatform {
         hardware_available: { ctx, json in
             guard let json, let key = decodeJSON(json, as: HardwareKeyRef.self) else { return false }
             return box(ctx).hardwareAvailable(key)
+        },
+        ask_secret: { ctx, json in
+            guard let json, let req = decodeJSON(json, as: SecretRequest.self),
+                  let pin = box(ctx).askSecret(req), !pin.isEmpty
+            else { return nil }
+            return strdup(pin)  // the core wipes it after reading
         }
     )
 }
@@ -443,6 +529,7 @@ final class CoreAgent {
     }
 
     func lockAll() { sshush_agent_lock_all(handle) }
+    func cancelDeviceWait() { sshush_agent_cancel_device_wait(handle) }
 
     func keys() throws -> [KeyInfo] { try result(sshush_agent_list_keys(handle)) }
 
@@ -461,6 +548,37 @@ final class CoreAgent {
 
     func generateKey(name: String, comment: String) throws -> KeyInfo {
         try result(sshush_agent_generate_key(handle, name, comment))
+    }
+
+    /// Plugged-in YubiKeys and the keys in their PIV slots (no PIN needed).
+    static func pivList() throws -> [PivCard] {
+        try result(sshush_piv_list())
+    }
+
+    /// Use a key in a YubiKey PIV slot. The core checks `pin` on the YubiKey
+    /// (one try) and seals it to this Mac's device key.
+    /// `savePin`: keep it sealed to this Mac; false: ask once per session.
+    func addPivKey(name: String, serial: UInt32, slot: String, pin: String?, savePin: Bool) throws -> KeyInfo {
+        struct Request: Encodable {
+            var name: String
+            var serial: UInt32
+            var slot: String
+            var pin: String?
+            var savePin: Bool
+        }
+        let json = String(decoding: try encoder.encode(
+            Request(name: name, serial: serial, slot: slot, pin: pin, savePin: savePin)), as: UTF8.self)
+        return try result(sshush_agent_add_piv_key(handle, json))
+    }
+
+    /// Enter a YubiKey key's PIN again (checked on the YubiKey first).
+    func setHardwareSecret(keyId: String, secret: String) throws -> KeyInfo {
+        try result(sshush_agent_set_hardware_secret(handle, keyId, secret))
+    }
+
+    /// Stop saving a YubiKey key's PIN; it's asked once per session instead.
+    func forgetHardwareSecret(keyId: String) throws -> KeyInfo {
+        try result(sshush_agent_forget_hardware_secret(handle, keyId))
     }
 
     /// Register a hardware key the app just created (see `HardwareKeys`).

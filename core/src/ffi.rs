@@ -15,9 +15,10 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::agent::{Agent, AgentConfig};
-use crate::hardware::{HardwareError, HardwareKey, HardwareSignRequest};
+use crate::hardware::{HardwareError, HardwareKey, HardwareKind, HardwareSignRequest};
+use crate::piv;
 use crate::hybrid::{DeviceDecapsulator, DevicePublicKey, SharedSecrets};
-use crate::platform::{Approval, ApprovalRequest, CallerInfo, Event, Peer, Platform};
+use crate::platform::{Approval, ApprovalRequest, CallerInfo, Event, Peer, Platform, SecretRequest};
 use crate::policy::KeyPolicy;
 use crate::procinfo;
 use crate::server::Server;
@@ -73,6 +74,10 @@ pub struct SshushPlatform {
     pub hardware_sign: extern "C" fn(ctx: *mut c_void, request_json: *const c_char) -> *mut c_char,
     /// Whether a hardware key's device is present. `key_json` is a `HardwareKey`.
     pub hardware_available: extern "C" fn(ctx: *mut c_void, key_json: *const c_char) -> bool,
+    /// Ask for a hardware key's PIN (keys set to "ask each session").
+    /// `request_json` is a `SecretRequest`. Returns the PIN (freed with
+    /// `free_string`), or NULL if cancelled.
+    pub ask_secret: extern "C" fn(ctx: *mut c_void, request_json: *const c_char) -> *mut c_char,
 }
 
 #[derive(serde::Deserialize)]
@@ -139,6 +144,11 @@ impl Platform for FfiPlatform {
 
     fn hardware_sign(&self, request: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareError> {
         use base64::Engine;
+        // YubiKey PIV is spoken by the core itself (PC/SC); the PIN never
+        // crosses into the app.
+        if request.key.kind == HardwareKind::Piv {
+            return piv::sign_request(request);
+        }
         let json = serde_json::to_string(request).map_err(|e| HardwareError::Failed(e.to_string()))?;
         let json = CString::new(json).map_err(|e| HardwareError::Failed(e.to_string()))?;
         let out = (self.0.hardware_sign)(self.0.ctx, json.as_ptr());
@@ -164,7 +174,26 @@ impl Platform for FfiPlatform {
         })
     }
 
+    fn ask_secret(&self, request: &SecretRequest) -> Option<Zeroizing<String>> {
+        let json = CString::new(serde_json::to_string(request).ok()?).ok()?;
+        let out = (self.0.ask_secret)(self.0.ctx, json.as_ptr());
+        if out.is_null() {
+            return None;
+        }
+        let pin = unsafe { CStr::from_ptr(out) }.to_str().ok().map(|s| Zeroizing::new(s.to_string()));
+        // Wipe the platform's copy before handing it back.
+        unsafe {
+            let len = libc::strlen(out);
+            std::ptr::write_bytes(out, 0, len);
+        }
+        (self.0.free_string)(self.0.ctx, out);
+        pin.filter(|p| !p.is_empty())
+    }
+
     fn hardware_available(&self, key: &HardwareKey) -> bool {
+        if key.kind == HardwareKind::Piv {
+            return piv::available(key);
+        }
         let Ok(json) = CString::new(serde_json::to_string(key).unwrap_or_default()) else { return false };
         (self.0.hardware_available)(self.0.ctx, json.as_ptr())
     }
@@ -340,6 +369,18 @@ pub unsafe extern "C" fn sshush_agent_lock_all(agent: *const SshushAgent) {
     }
 }
 
+/// "Cancel" on the app's "Plug in your YubiKey" panel: signatures waiting
+/// for a device give up.
+///
+/// # Safety
+/// `agent` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_cancel_device_wait(agent: *const SshushAgent) {
+    if let Some(a) = unsafe { agent.as_ref() } {
+        a.agent.cancel_device_wait();
+    }
+}
+
 /// `{"ok": [KeyInfo…]}`
 ///
 /// # Safety
@@ -469,11 +510,161 @@ pub unsafe extern "C" fn sshush_agent_add_hardware_key(
         Ok(p) => p,
         Err(e) => return err(format!("invalid public key: {e}")),
     };
-    match a.agent.store().add_hardware(&req.name, &req.comment, &req.algorithm, &public, req.hardware) {
+    match a.agent.store().add_hardware(&req.name, &req.comment, &req.algorithm, &public, req.hardware, None) {
         Ok(info) => {
             a.sync_ssh_config();
             ok(info)
         }
+        Err(e) => err(e),
+    }
+}
+
+/// Plugged-in YubiKeys and the keys in their PIV slots. Doesn't need the
+/// PIN. `{"ok": [CardInfo]}` (see `piv::CardInfo`).
+#[unsafe(no_mangle)]
+pub extern "C" fn sshush_piv_list() -> *mut c_char {
+    match piv::list() {
+        Ok(cards) => ok(cards),
+        Err(e) => err(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AddPivKey {
+    name: String,
+    serial: u32,
+    /// e.g. "9a".
+    slot: String,
+    /// Required if the slot has a PIN policy other than "never". Checked
+    /// against the YubiKey before it's saved.
+    #[serde(default)]
+    pin: Option<String>,
+    /// Keep the PIN sealed on this Mac (default), or ask for it once per
+    /// session. Either way it's checked on the YubiKey before the key is added.
+    #[serde(default = "yes")]
+    save_pin: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Drop for AddPivKey {
+    fn drop(&mut self) {
+        if let Some(pin) = &mut self.pin {
+            zeroize::Zeroize::zeroize(pin);
+        }
+    }
+}
+
+/// Use a key in a YubiKey PIV slot. Checks the PIN on the YubiKey (one try:
+/// a wrong PIN comes back as an error saying how many tries are left), then
+/// stores the slot reference and the PIN sealed to the device key.
+/// `request_json`: `{"name","serial","slot","pin"}`. `{"ok": KeyInfo}`
+///
+/// # Safety
+/// `agent` must be a live handle; `request_json` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_add_piv_key(agent: *const SshushAgent, request_json: *const c_char) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(json) = (unsafe { str_arg(request_json) }) else { return err("request is required") };
+    let req: AddPivKey = match serde_json::from_str(json) {
+        Ok(r) => r,
+        Err(e) => return err(format!("invalid request: {e}")),
+    };
+    let Ok(slot) = u8::from_str_radix(&req.slot, 16) else { return err(format!("bad slot {:?}", req.slot)) };
+    // Look first, without the PIN, to learn whether the slot needs one.
+    let cards = match piv::list() {
+        Ok(c) => c,
+        Err(e) => return err(e),
+    };
+    let Some(card) = cards.iter().find(|c| c.serial == req.serial) else {
+        return err(piv::PivError::NotPresent(req.serial));
+    };
+    let Some(info) = card.slots.iter().find(|s| s.slot == format!("{slot:02x}")) else {
+        return err(piv::PivError::EmptySlot(slot));
+    };
+    let Some(algorithm) = info.ssh_algorithm else {
+        return err(format!("slot {} holds a {:?} key; SSHush can use P-256 and Ed25519 keys", info.slot, info.algorithm));
+    };
+    let hardware = piv::hardware_key(&card.label, card.serial, info, req.save_pin);
+    let needs_pin = info.pin_policy != piv::PinPolicy::Never;
+    // Before the PIN goes to the YubiKey: a duplicate would waste the check.
+    if let Ok(public) = crate::hardware::public_key_from_device(algorithm, &info.public_key, "") {
+        match a.agent.store().existing_name(&public) {
+            Ok(Some(name)) => return err(crate::store::StoreError::Duplicate(name)),
+            Ok(None) => {}
+            Err(e) => return err(e),
+        }
+    }
+    let pin = req.pin.as_deref().filter(|p| !p.is_empty());
+    if needs_pin {
+        // Checked even when it won't be saved, so a typo shows up now rather
+        // than on the first push.
+        let Some(pin) = pin else { return err("this key needs the YubiKey's PIN") };
+        if let Err(e) = piv::check(req.serial, slot, Some(pin)) {
+            return err(e);
+        }
+    }
+    let comment = format!("{} slot {}", card.label, info.slot);
+    let secret = if hardware.sealed { pin } else { None };
+    match a.agent.store().add_hardware(&req.name, &comment, algorithm, &info.public_key, hardware, secret) {
+        Ok(info) => {
+            a.sync_ssh_config();
+            ok(info)
+        }
+        Err(e) => err(e),
+    }
+}
+
+/// Stop saving a YubiKey key's PIN: the sealed copy is deleted, and the
+/// PIN is asked once per session from now on. `{"ok": KeyInfo}`
+///
+/// # Safety
+/// `agent` must be a live handle; `key_id` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_forget_hardware_secret(agent: *const SshushAgent, key_id: *const c_char) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(id) = (unsafe { str_arg(key_id) }) else { return err("key id is required") };
+    a.agent.forget_secret(id);
+    match a.agent.store().forget_hardware_secret(id) {
+        Ok(info) => ok(info),
+        Err(e) => err(e),
+    }
+}
+
+/// Enter a hardware key's secret again (a YubiKey PIN that was changed or
+/// refused), or start saving it. Checked on the YubiKey first (one try), then sealed in place of
+/// the old one. `{"ok": KeyInfo}`
+///
+/// # Safety
+/// `agent` must be a live handle; strings NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_set_hardware_secret(
+    agent: *const SshushAgent,
+    key_id: *const c_char,
+    secret: *const c_char,
+) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(id) = (unsafe { str_arg(key_id) }) else { return err("key id is required") };
+    let Some(secret) = (unsafe { str_arg(secret) }) else { return err("PIN is required") };
+    let meta = match a.agent.store().meta(id) {
+        Ok(m) => m,
+        Err(e) => return err(e),
+    };
+    let Some(hw) = meta.hardware.filter(|hw| hw.kind == HardwareKind::Piv) else {
+        return err("only YubiKey keys have a PIN");
+    };
+    let (serial, slot) = match piv::parse_handle(&hw.handle) {
+        Ok(h) => h,
+        Err(e) => return err(e),
+    };
+    if let Err(e) = piv::check(serial, slot, Some(secret)) {
+        return err(e);
+    }
+    a.agent.forget_secret(id);
+    match a.agent.store().set_hardware_secret(id, secret) {
+        Ok(info) => ok(info),
         Err(e) => err(e),
     }
 }

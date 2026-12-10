@@ -88,6 +88,9 @@ struct MenuContent: View {
             }
         }
         Divider()
+        if DebugScreens.enabled {
+            DebugMenu()
+        }
         Button("Open SSHush…") { showMainWindow(openWindow) }
         .keyboardShortcut(",")
         Button("Quit SSHush") { NSApp.terminate(nil) }
@@ -189,12 +192,18 @@ struct KeysPane: View {
                 }
                 Divider()
                 HStack {
-                    Button { newKey() } label: { Label("New Key", systemImage: "plus") }
-                        .help("Create a new SSH key in SSHush")
-                    Button { importKey() } label: { Label("Import", systemImage: "square.and.arrow.down") }
-                        .help("Import an existing SSH key file")
-                    Button { importFrom1Password() } label: { Label("1Password", systemImage: "lock.rectangle.stack") }
-                        .help("Import an SSH key stored in 1Password")
+                    Menu {
+                        Button { newKey() } label: { Label("Create a New Key…", systemImage: "plus") }
+                        Divider()
+                        Button { importKey() } label: { Label("Import a Key File…", systemImage: "square.and.arrow.down") }
+                        Button { importFrom1Password() } label: { Label("Import from 1Password…", systemImage: "lock.rectangle.stack") }
+                        Button { addYubiKey() } label: { Label("Use a Key on a YubiKey…", systemImage: "key.radiowaves.forward") }
+                    } label: {
+                        Label("Add Key", systemImage: "plus")
+                    }
+                    .menuStyle(.button)
+                    .fixedSize()
+                    .help("Create a key, import one, or use one on a YubiKey")
                     Spacer()
                 }
                 .padding(8)
@@ -214,6 +223,7 @@ struct KeysPane: View {
                             .buttonStyle(.borderedProminent)
                         Button("Import Existing Key…") { importKey() }
                         Button("Import from 1Password…") { importFrom1Password() }
+                        Button("Use a Key on a YubiKey…") { addYubiKey() }
                     }
                 } else {
                     ContentUnavailableView("Select a key", systemImage: "key.horizontal")
@@ -225,6 +235,10 @@ struct KeysPane: View {
 
     private func newKey() {
         if let id = model.generateKey() { selection = id }
+    }
+
+    private func addYubiKey() {
+        if let id = model.addYubiKeyKey() { selection = id }
     }
 
     private func importFrom1Password() {
@@ -295,6 +309,23 @@ struct KeyDetail: View {
                     .onSubmit { if name != key.name { model.rename(key, to: name) } }
                 LabeledContent("Type", value: key.algorithm)
                 LabeledContent("Stored", value: storage)
+                if key.hardware?.secretRejected == true {
+                    Label("The YubiKey refused the saved PIN, so SSHush has stopped using this key. Enter the PIN again to continue.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+                if let hw = key.hardware, hw.kind == HardwareKeyKind.piv,
+                   hw.sealed || hw.interaction.perUnlock.contains("pin") {
+                    Toggle(isOn: Binding(get: { hw.sealed }, set: { model.setSavePin(key, $0) })) {
+                        Text("Save the PIN on this Mac")
+                        Text(hw.sealed
+                             ? "Sealed to the Secure Enclave; Touch ID unlocks it."
+                             : "Asked the first time the key is used, forgotten when the keys lock.")
+                    }
+                    if hw.sealed {
+                        Button("Update PIN…") { model.updatePin(key) }
+                    }
+                }
                 LabeledContent("Fingerprint") {
                     Text(key.fingerprint).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                 }
@@ -432,7 +463,9 @@ struct KeyDetail: View {
                     Button("Delete Key…", role: .destructive) { model.delete(key) }
                 }
                 if !key.exportable {
-                    Text("This key was made inside \(key.hardware?.device ?? "a hardware device") and can never leave it, so it can't be exported or backed up, only replaced. Add a second key to important servers in case this Mac is lost or erased.")
+                    Text(key.hardware?.kind == HardwareKeyKind.piv
+                         ? "This key lives on \(key.hardware?.device ?? "your YubiKey") and can never leave it, so it can't be exported or backed up, only replaced. Add a second key to important servers in case the YubiKey is lost."
+                         : "This key was made inside \(key.hardware?.device ?? "a hardware device") and can never leave it, so it can't be exported or backed up, only replaced. Add a second key to important servers in case this Mac is lost or erased.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if !key.exports.isEmpty {
@@ -493,6 +526,14 @@ struct KeyDetail: View {
 
     private var storage: String {
         guard let hw = key.hardware else { return "Encrypted to this Mac's Secure Enclave (exportable)" }
+        if hw.kind == HardwareKeyKind.piv {
+            let slot = hw.handle.split(separator: "/").last.map { " slot \($0)" } ?? ""
+            var parts = ["On \(hw.device ?? "a YubiKey")\(slot), can't be exported."]
+            if hw.sealed { parts.append("PIN saved; Touch ID once until the keys lock.") }
+            else if hw.interaction.perUnlock.contains("pin") { parts.append("PIN asked once until the keys lock.") }
+            if hw.interaction.perSignature.contains("touch") { parts.append("Touch the YubiKey for every signature.") }
+            return parts.joined(separator: " ")
+        }
         let device = hw.kind == HardwareKeyKind.secureEnclave ? "In this Mac's Secure Enclave" : "On \(hw.device ?? "a hardware device")"
         let touch = hw.interaction.perSignature.contains("user_presence")
             ? "Touch ID for every signature" : "Touch ID once until the keys lock"

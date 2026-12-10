@@ -11,6 +11,131 @@ enum Prompts {
         alert.runModal()
     }
 
+    typealias Command = (label: String, command: String)
+
+    /// A message with shell commands to run: each in its own selectable
+    /// monospaced box, with a "Copy" button per command. `setup`: earlier
+    /// steps some people need, shown first but collapsed behind a disclosure
+    /// triangle. `icon`: an SF Symbol name to show instead of the app icon.
+    static func instructions(title: String, message: String, commands: [Command],
+                             setup: (title: String, intro: String?, commands: [Command])? = nil,
+                             footnote: String? = nil, icon: String? = nil, startExpanded: Bool = false) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        if let icon, let image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) {
+            alert.icon = image.withSymbolConfiguration(.init(pointSize: 48, weight: .regular))
+        }
+        let copier = CommandCopier()
+        let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+
+        // Label + command box + Copy, for each command; spacing between commands.
+        func rows(_ list: [Command]) -> NSStackView {
+            var views: [NSView] = []
+            for item in list {
+                let label = NSTextField(wrappingLabelWithString: item.label)
+                label.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+                // One line: wrapping would break flags at their hyphens.
+                let text = NSTextField(labelWithString: item.command)
+                text.font = mono
+                text.lineBreakMode = .byTruncatingMiddle
+                text.isSelectable = true
+                text.drawsBackground = true
+                text.backgroundColor = .textBackgroundColor
+                text.isBezeled = true
+                text.bezelStyle = .roundedBezel
+                let copy = NSButton(title: "Copy", target: copier, action: #selector(CommandCopier.copy(_:)))
+                copy.tag = copier.commands.count
+                copier.commands.append(item.command)
+                copy.controlSize = .small
+                copy.setContentHuggingPriority(.required, for: .horizontal)
+                let row = NSStackView(views: [text, copy])
+                row.alignment = .centerY
+                row.spacing = 6
+                let block = NSStackView(views: [label, row])
+                block.orientation = .vertical
+                block.alignment = .leading
+                block.spacing = 4
+                label.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+                row.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+                views.append(block)
+            }
+            let stack = NSStackView(views: views)
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 12
+            for v in views { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+            return stack
+        }
+
+        var views: [NSView] = []
+        let toggle = DisclosureToggle()
+        if let setup {
+            let triangle = NSButton(title: "", target: toggle, action: #selector(DisclosureToggle.toggled(_:)))
+            triangle.bezelStyle = .disclosure
+            triangle.setButtonType(.pushOnPushOff)
+            triangle.state = startExpanded ? .on : .off
+            let heading = NSButton(title: setup.title, target: toggle, action: #selector(DisclosureToggle.clickedTitle(_:)))
+            heading.isBordered = false
+            heading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+            let header = NSStackView(views: [triangle, heading])
+            header.spacing = 4
+            var inner: [NSView] = []
+            if let intro = setup.intro {
+                let text = NSTextField(wrappingLabelWithString: intro)
+                text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+                text.textColor = .secondaryLabelColor
+                inner.append(text)
+            }
+            inner.append(rows(setup.commands))
+            let body = NSStackView(views: inner)
+            body.orientation = .vertical
+            body.alignment = .leading
+            body.spacing = 10
+            body.edgeInsets = NSEdgeInsets(top: 2, left: 18, bottom: 6, right: 0)
+            for v in inner { v.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -18).isActive = true }
+            body.isHidden = !startExpanded
+            toggle.triangle = triangle
+            toggle.body = body
+            views += [header, body]
+        }
+        views.append(rows(commands))
+        if let footnote {
+            let note = NSTextField(wrappingLabelWithString: footnote)
+            note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            note.textColor = .secondaryLabelColor
+            views.append(note)
+        }
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let all = commands + (setup?.commands ?? [])
+        let widest = all.map { ($0.command as NSString).size(withAttributes: [.font: mono]).width }.max() ?? 0
+        let width = min(max(380, widest + 110), 640)
+        stack.widthAnchor.constraint(equalToConstant: width).isActive = true
+        // Everything full width but the disclosure header (index 0 with `setup`).
+        for (i, v) in views.enumerated() where !(setup != nil && i == 0) {
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        func fit() {
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            stack.layoutSubtreeIfNeeded()
+            stack.frame = NSRect(origin: .zero, size: stack.fittingSize)
+            stack.translatesAutoresizingMaskIntoConstraints = true
+        }
+        fit()
+        alert.accessoryView = stack
+        toggle.onChange = {
+            fit()
+            alert.layout()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        withExtendedLifetime((copier, toggle)) { _ = alert.runModal() }
+    }
+
     static func confirm(title: String, message: String, confirm: String, destructive: Bool = false) -> Bool {
         let alert = NSAlert()
         alert.messageText = title
@@ -41,7 +166,8 @@ enum Prompts {
 
     /// Returns nil if cancelled. With `confirmTwice`, asks for the text twice
     /// and requires a match (for new passphrases).
-    static func secureText(title: String, message: String, confirm: String, confirmTwice: Bool = false) -> String? {
+    static func secureText(title: String, message: String, confirm: String, confirmTwice: Bool = false,
+                           placeholder: String = "Passphrase") -> String? {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
@@ -49,9 +175,9 @@ enum Prompts {
         alert.addButton(withTitle: "Cancel")
 
         let first = NSSecureTextField(frame: NSRect(x: 0, y: confirmTwice ? 30 : 0, width: 260, height: 24))
-        first.placeholderString = "Passphrase"
+        first.placeholderString = placeholder
         let second = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        second.placeholderString = "Repeat passphrase"
+        second.placeholderString = "Repeat \(placeholder.lowercased())"
         let stack = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: confirmTwice ? 54 : 24))
         stack.addSubview(first)
         if confirmTwice { stack.addSubview(second) }
@@ -70,6 +196,68 @@ enum Prompts {
             return value
         }
         return nil
+    }
+
+    /// A YubiKey PIN, optionally with a "Save the PIN on this Mac" checkbox
+    /// (`save`: its title and initial state) and a note under it that
+    /// follows the checkbox (`note(checked)`). Nil if cancelled.
+    static func pin(title: String, message: String, confirm: String,
+                    save: (title: String, on: Bool)? = nil,
+                    note: ((Bool) -> String)? = nil) -> (pin: String, save: Bool)? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: confirm)
+        alert.addButton(withTitle: "Cancel")
+
+        let field = NSSecureTextField()
+        field.placeholderString = "YubiKey PIN"
+        var views: [NSView] = [field]
+        let box = save.map { NSButton(checkboxWithTitle: $0.title, target: nil, action: nil) }
+        let noteLabel = NSTextField(wrappingLabelWithString: "")
+        noteLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        noteLabel.textColor = .secondaryLabelColor
+        let toggle = CheckboxObserver()
+        if let box, let save {
+            box.state = save.on ? .on : .off
+            box.target = toggle
+            box.action = #selector(CheckboxObserver.changed(_:))
+            views.append(box)
+        }
+        if let note {
+            noteLabel.stringValue = note(box?.state == .on)
+            toggle.onChange = { noteLabel.stringValue = note(box?.state == .on) }
+            views.append(noteLabel)
+        }
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.widthAnchor.constraint(equalToConstant: 300),
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor),
+        ])
+        // Only when it's in the stack: a constraint between views with no
+        // common ancestor throws.
+        if note != nil {
+            noteLabel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        stack.layoutSubtreeIfNeeded()
+        stack.frame = NSRect(origin: .zero, size: stack.fittingSize)
+        stack.translatesAutoresizingMaskIntoConstraints = true
+        alert.accessoryView = stack
+        alert.window.initialFirstResponder = field
+
+        NSApp.activate(ignoringOtherApps: true)
+        return withExtendedLifetime(toggle) {
+            while alert.runModal() == .alertFirstButtonReturn {
+                let value = field.stringValue
+                if value.isEmpty { continue }
+                return (value, box?.state == .on)
+            }
+            return nil
+        }
     }
 
     struct NewKey {
@@ -153,6 +341,38 @@ enum Prompts {
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         return popup.indexOfSelectedItem
     }
+}
+
+/// Copies `commands[sender.tag]` to the clipboard.
+private final class CommandCopier: NSObject {
+    var commands: [String] = []
+    @objc func copy(_ sender: NSButton) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(commands[sender.tag], forType: .string)
+        sender.title = "Copied"
+    }
+}
+
+/// Shows or hides a collapsible section (triangle or its title).
+private final class DisclosureToggle: NSObject {
+    weak var triangle: NSButton?
+    weak var body: NSView?
+    var onChange: () -> Void = {}
+    @objc func toggled(_ sender: NSButton) {
+        body?.isHidden = sender.state == .off
+        onChange()
+    }
+    @objc func clickedTitle(_: NSButton) {
+        guard let triangle else { return }
+        triangle.state = triangle.state == .on ? .off : .on
+        toggled(triangle)
+    }
+}
+
+/// Reports a checkbox change (buttons hold their target weakly).
+private final class CheckboxObserver: NSObject {
+    var onChange: () -> Void = {}
+    @objc func changed(_: NSButton) { onChange() }
 }
 
 /// Groups radio buttons (same superview + same action) and reports changes.

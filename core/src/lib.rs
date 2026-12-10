@@ -9,6 +9,7 @@ pub mod classify;
 pub mod ffi;
 pub mod hardware;
 pub mod hybrid;
+pub mod piv;
 pub mod platform;
 pub mod policy;
 pub mod procinfo;

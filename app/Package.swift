@@ -15,6 +15,8 @@ let package = Package(
                 .unsafeFlags(["-L", "../core/target/release"]),
                 .linkedFramework("Security"),
                 .linkedFramework("LocalAuthentication"),
+                // YubiKey PIV, spoken by the Rust core.
+                .linkedFramework("PCSC"),
             ]
         ),
     ]

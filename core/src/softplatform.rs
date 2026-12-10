@@ -45,6 +45,12 @@ pub struct SoftPlatform {
     hardware_dir: Option<PathBuf>,
     /// Pretend the device is unplugged.
     pub hardware_present: std::sync::atomic::AtomicBool,
+    /// Make the stand-in device want this PIN (the sealed secret), like a
+    /// YubiKey PIV slot. Unset: Secure Enclave-style keys.
+    pub pin: Mutex<Option<String>>,
+    /// What the user "types" when asked for a PIN (`ask_secret`). None =
+    /// cancel.
+    pub typed_pin: Mutex<Option<String>>,
 }
 
 impl SoftPlatform {
@@ -58,6 +64,8 @@ impl SoftPlatform {
             hardware: Mutex::new(HashMap::new()),
             hardware_dir: None,
             hardware_present: std::sync::atomic::AtomicBool::new(true),
+            pin: Mutex::new(None),
+            typed_pin: Mutex::new(None),
         }
     }
 
@@ -104,6 +112,7 @@ impl SoftPlatform {
             kind: HardwareKind::SoftwareTest,
             handle,
             sealed: !per_signature_presence,
+            secret_rejected: false,
             device: Some("Test device".into()),
             interaction,
         };
@@ -164,7 +173,11 @@ impl Platform for SoftPlatform {
 
     fn hardware_sign(&self, req: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareError> {
         use p256::ecdsa::signature::Signer as _;
-        if req.key.kind != HardwareKind::SoftwareTest {
+        if req.key.kind == HardwareKind::Piv {
+            // A real YubiKey (sshush-dev with one plugged in).
+            return crate::piv::sign_request(req);
+        }
+        if !matches!(req.key.kind, HardwareKind::SoftwareTest | HardwareKind::SoftwareTestToken) {
             return Err(HardwareError::Unavailable(format!("{} isn't on this platform", req.key.kind.label())));
         }
         if !self.hardware_available(req.key) {
@@ -179,17 +192,37 @@ impl Platform for SoftPlatform {
                 return Err(HardwareError::Cancelled);
             }
         }
-        let secret = self.hardware_secret(&req.key.handle).ok_or_else(|| HardwareError::Unavailable("no such key".into()))?;
+        // PIV-style: the handle names the key, the secret is a PIN.
+        // Secure Enclave-style: the handle is empty and the secret is the handle.
+        if let Some(pin) = self.pin.lock().unwrap().as_deref() {
+            self.log.lock().unwrap().push("hw-pin".into());
+            if req.secret != Some(pin) {
+                return Err(HardwareError::SecretRejected("wrong PIN".into()));
+            }
+        }
+        let handle = if req.key.handle.is_empty() { req.secret.unwrap_or_default() } else { &req.key.handle };
+        let secret = self.hardware_secret(handle).ok_or_else(|| HardwareError::Unavailable("no such key".into()))?;
         let sk = p256::ecdsa::SigningKey::from_slice(secret.as_ref()).map_err(|e| HardwareError::Failed(e.to_string()))?;
         let sig: p256::ecdsa::Signature = sk.sign(req.data);
         self.log.lock().unwrap().push(format!("hw-sign: {}", req.key_name));
         Ok(sig.to_bytes().to_vec())
     }
 
+    fn ask_secret(&self, req: &crate::platform::SecretRequest) -> Option<Zeroizing<String>> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("ask-pin: {}", req.previous_error.as_deref().unwrap_or("first")));
+        self.typed_pin.lock().unwrap().clone().map(Zeroizing::new)
+    }
+
     fn hardware_available(&self, key: &HardwareKey) -> bool {
+        if key.kind == HardwareKind::Piv {
+            return crate::piv::available(key);
+        }
         // A sealed key's handle isn't known until it's unlocked, so only
         // the device's presence can be checked.
-        key.kind == HardwareKind::SoftwareTest
+        matches!(key.kind, HardwareKind::SoftwareTest | HardwareKind::SoftwareTestToken)
             && self.hardware_present.load(std::sync::atomic::Ordering::Relaxed)
             && (key.sealed || self.hardware_secret(&key.handle).is_some())
     }
@@ -244,7 +277,7 @@ impl Platform for SoftPlatform {
     fn notify(&self, event: &Event) {
         let line = serde_json::to_string(event).unwrap_or_default();
         self.log.lock().unwrap().push(line.clone());
-        if self.mode == ApproveMode::Interactive {
+        if self.mode == ApproveMode::Interactive || std::env::var_os("SSHUSH_DEBUG").is_some() {
             eprintln!("event: {line}");
         }
     }

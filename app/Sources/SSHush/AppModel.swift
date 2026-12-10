@@ -373,6 +373,163 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Use a key that's already on a YubiKey (PIV slot, e.g. made by
+    /// yubikey-agent or `ykman piv keys generate`). Asks for the PIN, which
+    /// the core checks; it's then either sealed to this Mac or asked again
+    /// each session. Returns the new key's id.
+    func addYubiKeyKey() -> String? {
+        guard let agent else { return nil }
+        let cards: [PivCard]
+        do { cards = try CoreAgent.pivList() } catch {
+            showError("Couldn't read your YubiKey", error)
+            return nil
+        }
+        let id = Self.yubiKeySetup(cards: cards) { name, serial, slot, pin, save in
+            try agent.addPivKey(name: name, serial: serial, slot: slot, pin: pin, savePin: save).id
+        }
+        if id != nil { refresh() }
+        return id
+    }
+
+    /// The prompts of "Use a key on a YubiKey", given what's plugged in.
+    /// `add` registers the chosen slot (the core checks the PIN) and returns
+    /// the key id. Separate from the agent so the debug menu can run it on
+    /// sample YubiKeys (`DebugScreens`).
+    static func yubiKeySetup(cards: [PivCard],
+                             add: (_ name: String, _ serial: UInt32, _ slot: String, _ pin: String?, _ savePin: Bool) throws -> String)
+        -> String? {
+        guard !cards.isEmpty else {
+            Prompts.message(title: "No YubiKey found", message: "Plug in your YubiKey and try again.")
+            return nil
+        }
+        let options = cards.flatMap { card in card.slots.map { (card, $0) } }
+        let usable = options.filter { $0.1.sshAlgorithm != nil }
+        guard !usable.isEmpty else {
+            let kinds = Set(options.map(\.1.algorithmLabel)).sorted().joined(separator: ", ")
+            let found = options.isEmpty ? "has no PIV keys" : "has only keys SSHush can't use (\(kinds))"
+            Prompts.instructions(
+                title: "No usable key on your YubiKey",
+                message: "\(cards.map(\.label).joined(separator: ", ")) \(found). SSHush needs a P-256 or Ed25519 key in a PIV slot. You can make one with ykman (brew install ykman), then try again.",
+                commands: [
+                    ("Make a P-256 key in slot 9a (asks for the PIN once per session, and a touch per signature):",
+                     "ykman piv keys generate -a ECCP256 --pin-policy ONCE --touch-policy ALWAYS 9a -"),
+                ],
+                setup: (
+                    title: "New YubiKey? Change its default PIN first",
+                    intro: "A new YubiKey uses well-known defaults, so anyone holding it could use its keys. Run these first; each asks for the current value, then the new one.",
+                    commands: [
+                        ("Change the PIN (6–8 characters; the default is 123456):",
+                         "ykman piv access change-pin"),
+                        ("Change the PUK, which unblocks a locked PIN (the default is 12345678):",
+                         "ykman piv access change-puk"),
+                        ("Replace the default management key with a random one, kept on the YubiKey behind your PIN:",
+                         "ykman piv access change-management-key --generate --protect"),
+                    ]),
+                footnote: "This replaces anything already in slot 9a. Keep your PIN and PUK in your password manager: after 3 wrong PINs the YubiKey locks its PIV keys until you use the PUK.",
+                icon: "key.radiowaves.forward")
+            return nil
+        }
+        let pick: Int
+        if usable.count == 1 {
+            pick = 0
+        } else {
+            guard let i = Prompts.choose(
+                title: "Use a key on your YubiKey",
+                message: "Pick the PIV slot whose key you want SSHush to use. The key stays on the YubiKey.",
+                options: usable.map { card, slot in
+                    "\(card.label) · \(slot.slot) \(slot.label) · \(slot.algorithmLabel)\(slot.touchPolicy == "never" ? "" : " · touch")"
+                }, confirm: "Continue")
+            else { return nil }
+            pick = i
+        }
+        let (card, slot) = usable[pick]
+        guard let name = Prompts.text(
+            title: "Name this key", message: "A name to recognise it by in SSHush.",
+            placeholder: card.label, confirm: "Continue")
+        else { return nil }
+
+        let needsTouch = slot.touchPolicy != "never"
+        var message = "SSHush checks it on the YubiKey."
+        if let left = card.pinRetries { message += " \(left) \(left == 1 ? "try" : "tries") left before the YubiKey locks." }
+        message += "\n\nKeep your PIN and PUK in your password manager: SSHush can't show them again, and the YubiKey locks after 3 wrong PINs."
+        let note: (Bool) -> String = { save in
+            if save {
+                return "Sealed to this Mac's Secure Enclave and unlocked with Touch ID, like your other keys."
+                    + (needsTouch ? " The YubiKey still needs a touch for each signature."
+                                  : " This key doesn't need a touch, so Touch ID would be its only check.")
+            }
+            return "SSHush asks for it the first time the key is used, and forgets it when the keys lock."
+        }
+        var savePin = needsTouch
+        while true {
+            var pin: String? = nil
+            if slot.pinPolicy != "never" {
+                guard let answer = Prompts.pin(
+                    title: "PIN for \(card.label)", message: message, confirm: "Add Key",
+                    save: ("Save the PIN on this Mac", savePin), note: note)
+                else { return nil }
+                pin = answer.pin
+                savePin = answer.save
+            }
+            do {
+                return try add(name, card.serial, slot.slot, pin, savePin)
+            } catch let e as CoreError where e.message.hasPrefix("wrong PIN") {
+                message = e.message.prefix(1).uppercased() + e.message.dropFirst() + "."
+            } catch {
+                Prompts.message(title: "Couldn't add the YubiKey key", message: error.localizedDescription)
+                return nil
+            }
+        }
+    }
+
+    /// Enter a YubiKey key's PIN again (it was changed, or the YubiKey
+    /// refused the saved one).
+    func updatePin(_ key: KeyInfo) {
+        guard let agent else { return }
+        if Self.pinUpdate(keyName: key.name, save: { _ = try agent.setHardwareSecret(keyId: key.id, secret: $0) }) {
+            refresh()
+        }
+    }
+
+    /// Turn "Save the PIN on this Mac" on or off for a YubiKey key.
+    func setSavePin(_ key: KeyInfo, _ save: Bool) {
+        guard let agent else { return }
+        if save {
+            if Self.pinUpdate(keyName: key.name, firstTime: true,
+                              save: { _ = try agent.setHardwareSecret(keyId: key.id, secret: $0) }) {
+                refresh()
+            }
+        } else if Prompts.confirm(
+            title: "Stop saving the PIN for “\(key.name)”?",
+            message: "SSHush deletes the saved copy and asks for the PIN the first time the key is used after the keys lock. Make sure you have it in your password manager.",
+            confirm: "Stop Saving") {
+            perform("Couldn't change the PIN setting") { _ = try $0.forgetHardwareSecret(keyId: key.id) }
+        }
+    }
+
+    /// The prompts of "Update PIN…" (or, with `firstTime`, of turning on
+    /// "Save the PIN"). `save` checks and stores it. True if saved.
+    static func pinUpdate(keyName: String, firstTime: Bool = false, save: (String) throws -> Void) -> Bool {
+        var message = firstTime
+            ? "SSHush checks it on the YubiKey (one try), then keeps it sealed to this Mac's Secure Enclave and unlocks it with Touch ID."
+            : "SSHush checks it on the YubiKey (one try), then keeps it sealed to this Mac like before."
+        while true {
+            guard let pin = Prompts.secureText(
+                title: firstTime ? "Save the PIN for “\(keyName)”" : "New PIN for “\(keyName)”",
+                message: message, confirm: "Save", placeholder: "YubiKey PIN")
+            else { return false }
+            do {
+                try save(pin)
+                return true
+            } catch let e as CoreError where e.message.hasPrefix("wrong PIN") {
+                message = e.message.prefix(1).uppercased() + e.message.dropFirst() + "."
+            } catch {
+                Prompts.message(title: "Couldn't save the PIN", message: error.localizedDescription)
+                return false
+            }
+        }
+    }
+
     func rename(_ key: KeyInfo, to name: String) {
         perform("Couldn't rename the key") { try $0.updateKey(key.id, name: name) }
     }
@@ -398,7 +555,9 @@ final class AppModel: ObservableObject {
     func delete(_ key: KeyInfo) {
         guard Prompts.confirm(
             title: "Delete “\(key.name)”?",
-            message: key.isHardware
+            message: key.hardware?.kind == HardwareKeyKind.piv
+                ? "SSHush will stop using it and forget the saved PIN. The key itself stays on your YubiKey."
+                : key.isHardware
                 ? "The key lives only in this Mac's Secure Enclave, so it will be destroyed for good. Servers that use it will need a new key."
                 : "SSHush's encrypted copy will be removed. This can't be undone unless you have another copy of the key.",
             confirm: "Delete", destructive: true)
@@ -652,6 +811,41 @@ final class PlatformBridge: CorePlatform {
 
     func hardwareAvailable(_ key: HardwareKeyRef) -> Bool { HardwareKeys.isAvailable(key) }
 
+    /// "PIN for YubiKey …" for keys set to "ask each session". Blocks this
+    /// connection thread while the prompt is up on the main thread.
+    func askSecret(_ request: SecretRequest) -> String? {
+        // The approval's Touch ID isn't needed for this (nothing is sealed);
+        // don't leave it for a later unlock on this thread.
+        Thread.current.threadDictionary.removeObject(forKey: Self.contextKey)
+        guard Self.userCanAnswer() else { return nil }
+        Self.pinPromptQueue.wait()
+        defer { Self.pinPromptQueue.signal() }
+        let done = DispatchSemaphore(value: 0)
+        var pin: String?
+        DispatchQueue.main.async {
+            pin = Self.askPin(request)
+            done.signal()
+        }
+        done.wait()
+        return pin
+    }
+
+    /// One PIN prompt at a time.
+    private static let pinPromptQueue = DispatchSemaphore(value: 1)
+
+    /// The prompt itself (also shown by the debug menu).
+    @MainActor
+    static func askPin(_ request: SecretRequest) -> String? {
+        let who = request.caller?.displayName ?? "Something"
+        var message = "\(who) wants \(describe(request.operation, request.destination)) with “\(request.keyName)”."
+        if let cmd = request.caller?.command?.shortCommandLine { message += "\n\(cmd.count > 80 ? String(cmd.prefix(79)) + "…" : cmd)" }
+        if let why = request.previousError {
+            message += "\n\nThat PIN didn't work: \(why)."
+        }
+        message += "\n\nSSHush keeps it in memory until the keys lock. You can save it instead in the key's settings."
+        return Prompts.pin(title: "PIN for \(request.device)", message: message, confirm: "Continue")?.pin
+    }
+
     /// Device-key decapsulation: the Touch ID unlock. Only happens when there's
     /// no session copy of the key yet (first use after locking, or exports).
     func decapsulate(mlKemCiphertext: Data, p256Point: Data, reason: String) throws -> (Data, Data) {
@@ -664,8 +858,32 @@ final class PlatformBridge: CorePlatform {
         return secrets
     }
 
+    private let eventLog = Logger(subsystem: "dev.sshush.SSHush", category: "event")
+
     func notify(_ event: CoreEvent) {
+        if event.event == "denied" {
+            eventLog.notice("denied key=\(event.keyName ?? "-", privacy: .public) reason=\(event.reason ?? "-", privacy: .public)")
+        } else if event.event != "signed" {
+            eventLog.info("event \(event.event, privacy: .public) key=\(event.keyName ?? "-", privacy: .public)")
+        }
         if event.event == "locked" { lock() }
+        switch event.event {
+        case "touch_device", "plug_in_device":
+            let plugIn = event.event == "plug_in_device"
+            DispatchQueue.main.async { [weak self] in
+                if plugIn {
+                    TouchHint.show(.plugIn, for: event) { self?.model?.agent?.cancelDeviceWait() }
+                } else {
+                    TouchHint.show(.touch, for: event)
+                }
+            }
+            return
+        case "touch_done", "plug_in_done":
+            DispatchQueue.main.async { TouchHint.hide() }
+            return
+        default:
+            break
+        }
         DispatchQueue.main.async { [weak self] in self?.model?.record(event) }
     }
 

@@ -17,6 +17,9 @@ import Security
 
 enum HardwareKeyKind {
     static let secureEnclave = "secure_enclave"
+    /// YubiKey PIV. Signed by the core itself over PC/SC; never reaches
+    /// `HardwareKeys.sign`.
+    static let piv = "piv"
 }
 
 enum HardwareKeyError: LocalizedError {
@@ -121,7 +124,8 @@ enum EnclaveSigningKey {
             throw HardwareKeyError.failed("the Secure Enclave can't sign \(request.algorithm)")
         }
         guard SecureEnclave.isAvailable else { throw HardwareKeyError.unavailable("This Mac has no Secure Enclave.") }
-        guard let blob = Data(base64Encoded: request.key.handle) else {
+        // Sealed keys: the core passes the decrypted blob as the secret.
+        guard let blob = Data(base64Encoded: request.secret ?? request.key.handle) else {
             throw HardwareKeyError.unavailable("the key reference is damaged")
         }
         let key: SecureEnclave.P256.Signing.PrivateKey

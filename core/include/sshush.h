@@ -52,7 +52,9 @@ typedef struct {
     // request_json: {"key_id","key_name","key":HardwareKey,"algorithm",
     // "data":base64 message (the device hashes it per algorithm),"reason",
     // "unlock":bool (first use since the keys locked: do the key's
-    // per_unlock interaction, e.g. Touch ID, before signing)}.
+    // per_unlock interaction, e.g. Touch ID, before signing),
+    // "secret":string (only for sealed keys: the decrypted sealed secret;
+    // for the Secure Enclave, the key's dataRepresentation)}.
     // Returns JSON freed with free_string:
     //   {"signature":"<base64 raw>"}  (ECDSA: r||s, each field-size big-endian)
     // | {"error":"...","kind":"unavailable"|"cancelled"|"failed"}
@@ -60,6 +62,11 @@ typedef struct {
     // Whether a hardware key's device is present right now. key_json is a
     // HardwareKey {"kind","handle","device","interaction"}. Must be quick.
     bool (*hardware_available)(void *ctx, const char *key_json);
+    // Ask for a YubiKey key's PIN (keys set to "ask each session"). request_json:
+    // {"key_id","key_name","device","reason","previous_error":string|null,
+    //  "operation","destination","caller"}. Returns the PIN (freed with
+    // free_string; the core wipes it first) or NULL if cancelled.
+    char *(*ask_secret)(void *ctx, const char *request_json);
 } SshushPlatform;
 
 // device_public_key: ML-KEM-768 encapsulation key (1184 bytes) followed by
@@ -71,6 +78,9 @@ SshushAgent *sshush_agent_start(const char *data_dir,
                         char **error_out);
 void sshush_agent_stop(SshushAgent *agent);
 void sshush_agent_lock_all(const SshushAgent *agent);
+// Cancel on the "Plug in your YubiKey" panel (event plug_in_device): signatures
+// waiting for a device give up. They also give up by themselves after 60 s.
+void sshush_agent_cancel_device_wait(const SshushAgent *agent);
 char *sshush_agent_list_keys(const SshushAgent *agent);
 char *sshush_agent_status(const SshushAgent *agent);
 // {"ok": [ApprovalInfo]}: remembered approvals that are still active.
@@ -88,6 +98,23 @@ char *sshush_agent_generate_key(const SshushAgent *agent, const char *name, cons
 //              "interaction":{"per_unlock":["user_presence"],"per_signature":[]}}}
 // Returns {"ok": KeyInfo}.
 char *sshush_agent_add_hardware_key(const SshushAgent *agent, const char *request_json);
+// YubiKey PIV (spoken by the core over PC/SC; never reaches hardware_sign).
+// Plugged-in YubiKeys and their PIV keys: {"ok":[{"serial","version","reader",
+// "label","pin_retries","slots":[{"slot":"9a","label","algorithm",
+// "ssh_algorithm","public_key":base64,"pin_policy":"never"|"once"|"always",
+// "touch_policy":"never"|"always"|"cached","policies_known"}]}]}
+char *sshush_piv_list(void);
+// Use a PIV slot's key. request_json: {"name","serial","slot":"9a","pin","save_pin":bool}.
+// The PIN is checked on the YubiKey (one try). save_pin (default true): sealed to
+// the device key; false: not stored, asked once per session (ask_secret).
+// Returns {"ok": KeyInfo}.
+char *sshush_agent_add_piv_key(const SshushAgent *agent, const char *request_json);
+// Save a YubiKey key's PIN: re-enter it (changed, or refused:
+// KeyInfo.hardware.secret_rejected), or start saving it for an "ask each session" key.
+char *sshush_agent_set_hardware_secret(const SshushAgent *agent, const char *key_id,
+                                       const char *secret);
+// Stop saving a YubiKey key's PIN (deleted; asked once per session instead).
+char *sshush_agent_forget_hardware_secret(const SshushAgent *agent, const char *key_id);
 // Fails for hardware keys (KeyInfo.exportable == false).
 char *sshush_agent_export_openssh(const SshushAgent *agent, const char *key_id,
                               const char *passphrase);

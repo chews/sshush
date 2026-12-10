@@ -30,19 +30,33 @@ pub enum HardwareKind {
     /// is its `dataRepresentation` (base64): a blob only this Mac's Secure
     /// Enclave can use.
     SecureEnclave,
-    // Next: `Piv` (YubiKey PIV slot; handle = serial + slot) and `Fido2`
-    // (`sk-*` keys; handle = credential id + application).
+    /// A YubiKey PIV slot (see `piv.rs`). The handle is `"<serial>/<slot>"`;
+    /// the slot's PIN, if it needs one, is the sealed secret. Handled by the
+    /// core itself over PC/SC, not by the app.
+    Piv,
+    // Next: `Fido2` (`sk-*` keys; handle = credential id + application).
     /// A software stand-in used by tests and `sshush-dev` (see
     /// `softplatform.rs`). Never created by the app.
     SoftwareTest,
+    /// The same stand-in, behaving like a device you plug in (YubiKey).
+    SoftwareTestToken,
 }
 
 impl HardwareKind {
+    /// A device you plug in (and can forget to). Its keys are still offered
+    /// when it's missing, and signing asks the user to plug it in. Built-in
+    /// devices (the Secure Enclave) are either there or not.
+    pub fn removable(self) -> bool {
+        matches!(self, HardwareKind::Piv | HardwareKind::SoftwareTestToken)
+    }
+
     /// For the UI and logs.
     pub fn label(self) -> &'static str {
         match self {
             HardwareKind::SecureEnclave => "this Mac's Secure Enclave",
+            HardwareKind::Piv => "a YubiKey",
             HardwareKind::SoftwareTest => "a test device",
+            HardwareKind::SoftwareTestToken => "a test token",
         }
     }
 }
@@ -80,7 +94,8 @@ pub struct Interaction {
 pub struct HardwareKey {
     pub kind: HardwareKind,
     /// Stable, backend-defined reference to the key on the device. Opaque
-    /// to the core. Empty in the stored metadata when `sealed`.
+    /// to the core. Empty for sealed Secure Enclave keys, whose handle *is*
+    /// the sealed secret (see `sealed`).
     ///
     /// For the Secure Enclave it's the key's `dataRepresentation`: not the
     /// private key, and useless on any other Mac, but on *this* Mac any
@@ -88,14 +103,22 @@ pub struct HardwareKey {
     /// without a `.userPresence` ACL, with no prompt (checked 2026-12-09 with
     /// two separate unsigned binaries; design Q3). Hence `sealed`.
     pub handle: String,
-    /// The handle is a capability (see above), so it's stored like a
-    /// software key: encrypted to the device key in `<id>.age`, opened with
-    /// Touch ID on the first use after the keys lock and then kept only as a
-    /// session-key copy (`agent.rs`). Used when the device itself doesn't gate
-    /// each use. A YubiKey PIV reference (serial + slot) needn't be sealed:
-    /// the PIN and the physical device are the gate.
+    /// The key has a *sealed secret*: something that lets it sign without
+    /// asking the user, stored like a software key: encrypted to the device
+    /// key in `<id>.age`, opened with Touch ID on the first use after the
+    /// keys lock and then kept only as a session-key copy (`agent.rs`). It's
+    /// passed to the platform as [`HardwareSignRequest::secret`].
+    /// - Secure Enclave: the key's blob, which is a capability on this Mac
+    ///   (see `handle`).
+    /// - YubiKey PIV: the slot's PIN, so it's typed once, at setup.
     #[serde(default)]
     pub sealed: bool,
+    /// The device rejected the sealed secret (a wrong YubiKey PIN). The agent
+    /// won't use the key again until the secret is entered anew
+    /// ([`crate::store::Store::set_hardware_secret`]): retrying a wrong PIN
+    /// would lock the YubiKey.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret_rejected: bool,
     /// Human label of the device, e.g. "This Mac" or "YubiKey 5C (12345678)".
     #[serde(default)]
     pub device: Option<String>,
@@ -128,8 +151,11 @@ pub struct HardwareSignRequest<'a> {
     pub reason: &'a str,
     /// First use since the keys locked: the platform must do the
     /// `per_unlock` interaction now (Touch ID, PIN) before signing. Always
-    /// false for sealed keys: opening the handle was that interaction.
+    /// false for sealed keys: opening the secret was that interaction.
     pub unlock: bool,
+    /// The decrypted sealed secret (see [`HardwareKey::sealed`]), or None.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<&'a str>,
 }
 
 fn b64<S: serde::Serializer>(data: &&[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -144,6 +170,9 @@ pub enum HardwareError {
     Unavailable(String),
     #[error("cancelled")]
     Cancelled,
+    /// The device refused the sealed secret (wrong PIN). Not retried.
+    #[error("{0}")]
+    SecretRejected(String),
     #[error("{0}")]
     Failed(String),
 }

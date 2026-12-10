@@ -86,7 +86,7 @@ final class ApprovalPrompt: NSObject, NSWindowDelegate {
                                   self?.startTouchIDIfReady()
                               }) : nil)
         let panel = PromptPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 300),
             // Non-activating: the panel takes keyboard focus (and Touch ID)
             // without SSHush having to become the active app, which macOS
             // refuses while you're working in another app.
@@ -344,19 +344,7 @@ final class PromptModel: ObservableObject {
     /// The command the user (or agent) actually ran: the outermost process
     /// below the shell or app, e.g. `git push origin main` rather than the
     /// `ssh` it spawned.
-    var command: ProcessEntry? {
-        guard let procs = request?.caller.processes, !procs.isEmpty else { return nil }
-        let shells: Set<String> = ["zsh", "bash", "sh", "fish", "dash", "tcsh", "login", "nu", "xonsh"]
-        var best = procs[0]
-        for p in procs {
-            if shells.contains(p.name.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "-")))
-                || NSRunningApplication(processIdentifier: p.pid)?.bundleURL != nil {
-                break
-            }
-            best = p
-        }
-        return best
-    }
+    var command: ProcessEntry? { request?.caller.command }
 
     /// The outermost GUI app in the chain (Terminal, VS Code, …).
     var appProcess: ProcessEntry? {
@@ -383,14 +371,22 @@ struct PromptView: View {
             VStack(alignment: .leading, spacing: 14) {
                 header
                 if let r = model.request {
+                    // What's asking (context), then what to allow (choices).
                     details(r)
-                    durationChoice(r)
                 }
             }
             .padding(20)
+            if let r = model.request {
+                // The choices: a full-width band, like the action bar below.
+                durationChoice(r)
+                    .padding(.horizontal, 20).padding(.vertical, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.035))
+                    .overlay(alignment: .top) { Divider() }
+            }
             actionBar
         }
-        .frame(width: 460)
+        .frame(width: 560)
     }
 
     private var header: some View {
@@ -405,21 +401,27 @@ struct PromptView: View {
                     .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
                     .offset(x: 4, y: 4)
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 switch model.kind {
                 case .approve(let r):
-                    Text(actionText(r.operation, r.destination))
-                        .font(.headline)
-                        .help(r.destination.map { "Server host key \($0.hostKeyFingerprint)" } ?? "")
-                    HStack(spacing: 6) {
-                        Text(r.caller.appName ?? r.caller.displayName).foregroundStyle(.secondary)
+                    // Who (large), with its badges; then what it wants,
+                    // with the destination picked out.
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(r.caller.aiAgent ?? r.caller.displayName)
+                            .font(.title3.weight(.semibold))
+                        if r.caller.aiAgent != nil, let app = r.caller.appName {
+                            Text("in \(app)").foregroundStyle(.secondary)
+                        }
                         if let app = model.appProcess { SignerBadge(process: app) }
                         if let ai = r.caller.aiAgent {
-                            Label(ai, systemImage: "sparkles")
+                            Label("AI agent", systemImage: "sparkles")
                                 .font(.caption.weight(.medium)).foregroundStyle(.orange)
-                                .help("Requested by an AI agent")
+                                .help("Requested by \(ai), an AI agent")
                         }
                     }
+                    requestText(r)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(r.destination.map { "Server host key \($0.hostKeyFingerprint)" } ?? "")
                 case .unlock(let reason):
                     Text("Unlock your SSH key").font(.headline)
                     Text("Touch ID to \(reason)")
@@ -448,59 +450,70 @@ struct PromptView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .help("The chain was re-parented to launchd, e.g. a background job from a closed shell or a daemonized helper.")
             }
-            DetailRow(icon: "key.horizontal") {
-                Text(r.keyName).help(r.keyFingerprint)
-            }
-            if let cmd = model.command {
-                DetailRow(icon: "apple.terminal") {
-                    Text(cmd.commandLine)
-                        .font(.system(.callout, design: .monospaced))
-                        .lineLimit(2).textSelection(.enabled)
+            // A small label column, then pills: the key, what was run,
+            // where, and the process chain.
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 7) {
+                GridRow {
+                    FieldLabel("Key")
+                    KeyPill(name: r.keyName, fingerprint: r.keyFingerprint, hardware: r.keyHardware, device: r.keyDevice)
                 }
-                if let cwd = cmd.cwd {
-                    DetailRow(icon: "folder") {
-                        HStack(spacing: 5) {
-                            Text((cwd as NSString).abbreviatingWithTildeInPath)
-                                .lineLimit(1).truncationMode(.head)
-                                .help(cwd)
-                            // A local-only repository: the folder already
-                            // names it, so just add the branch here.
-                            if let repo = model.repo, repo.host == nil, let branch = repo.branch {
-                                BranchChip(branch: branch)
+                if let cmd = model.command {
+                    GridRow {
+                        FieldLabel("Command")
+                        CommandPill(process: cmd)
+                    }
+                }
+                let cwd = model.command?.cwd
+                if let repo = model.repo, let host = repo.host {
+                    GridRow {
+                        FieldLabel("Repo")
+                        HStack(spacing: 6) {
+                            Pill(icon: nil, tint: .purple,
+                                 help: "\(host)/\(repo.name)" + (cwd.map { "\nIn \($0)" } ?? "")) {
+                                HStack(spacing: 4) {
+                                    Text(repo.name).lineLimit(1).truncationMode(.middle)
+                                    if let service = repo.service {
+                                        Text(service).foregroundStyle(.secondary)
+                                    }
+                                }
                             }
+                            if let branch = repo.branch { BranchChip(branch: branch) }
+                        }
+                    }
+                } else if let cwd {
+                    GridRow {
+                        FieldLabel("Folder")
+                        HStack(spacing: 6) {
+                            Pill(icon: nil, tint: .gray, help: cwd) {
+                                Text((cwd as NSString).abbreviatingWithTildeInPath)
+                                    .lineLimit(1).truncationMode(.head)
+                            }
+                            // A local-only repository: the folder already
+                            // names it, so just add the branch.
+                            if let branch = model.repo?.branch { BranchChip(branch: branch) }
                         }
                     }
                 }
-            }
-            if let repo = model.repo, let host = repo.host {
-                DetailRow(icon: "arrow.triangle.branch") {
-                    HStack(spacing: 5) {
-                        Text(repo.name).lineLimit(1).truncationMode(.middle)
-                        if let service = repo.service {
-                            Text("on \(service)").foregroundStyle(.secondary)
+                GridRow {
+                    FieldLabel("Chain")
+                    // Opens in a popover so the prompt never changes size.
+                    Button {
+                        model.showChain.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("\(r.caller.processes.count) \(r.caller.processes.count == 1 ? "process" : "processes")")
+                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
                         }
-                        if let branch = repo.branch { BranchChip(branch: branch) }
+                        .font(.callout)
+                        .contentShape(Rectangle())
                     }
-                    .help("\(host)/\(repo.name)")
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Show the process chain")
+                    .popover(isPresented: $model.showChain, arrowEdge: .trailing) {
+                        ProcessChainPopover(caller: r.caller)
+                    }
                 }
-            }
-
-            // The chain opens in a popover so the prompt never changes size.
-            Button {
-                model.showChain.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Text("Process chain")
-                    CountBadge(count: r.caller.processes.count)
-                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                }
-                .font(.callout)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .popover(isPresented: $model.showChain, arrowEdge: .trailing) {
-                ProcessChainPopover(caller: r.caller)
             }
         }
     }
@@ -511,13 +524,14 @@ struct PromptView: View {
         if model.canRemember {
             let remembering = model.duration != .once
             VStack(alignment: .leading, spacing: 8) {
+                SectionHeader("Remember this approval").padding(.bottom, 2)
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 7) {
                     GridRow {
-                        ChoiceLabel("clock", help: "How long")
+                        FieldLabel("For").help("How long to remember this approval")
                         DurationControl(duration: $model.duration)
                     }
                     GridRow {
-                        ChoiceLabel("macwindow", help: "Who can use the key")
+                        FieldLabel("Who").help("Who can use the key without asking")
                         Segmented(selection: $model.who, options: [
                             (.session, model.sessionLabel, model.canSession),
                             (.app, model.appLabel, model.canApp),
@@ -528,7 +542,7 @@ struct PromptView: View {
                     .opacity(remembering ? 1 : 0.45)
                     if model.repo != nil {
                         GridRow {
-                            ChoiceLabel("arrow.triangle.branch", help: "Which repositories")
+                            FieldLabel("Repos").help("Which repositories")
                             Segmented(selection: $model.thisRepo, options: [
                                 (true, "This repo", true),
                                 (false, "Any repo", true),
@@ -541,10 +555,12 @@ struct PromptView: View {
                 Text(model.summary)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, FieldLabel.width + 10)
             }
         } else {
             Text("SSHush can't verify this caller, so it will ask each time.")
                 .font(.caption).foregroundStyle(.secondary)
+                .padding(.leading, FieldLabel.width + 10)
         }
     }
 
@@ -692,21 +708,6 @@ struct Segmented<T: Hashable>: View {
 }
 
 /// The icon at the start of a choice row; what it stands for is in the tooltip.
-struct ChoiceLabel: View {
-    let symbol: String
-    let help: String
-    init(_ symbol: String, help: String) { self.symbol = symbol; self.help = help }
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .frame(width: 18)
-            .gridColumnAlignment(.center)
-            .help(help)
-            .accessibilityLabel(help)
-    }
-}
-
 private struct SegmentStyle: ButtonStyle {
     let selected: Bool
     func makeBody(configuration: Configuration) -> some View {
@@ -917,12 +918,95 @@ func processIcon(_ p: ProcessEntry) -> NSImage {
 struct BranchChip: View {
     let branch: String
     var body: some View {
-        Text(branch)
-            .font(.caption.monospaced())
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.08)))
-            .lineLimit(1)
-            .help("Branch")
+        Pill(icon: nil, tint: .gray, help: "Branch \(branch)") {
+            Text(branch).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+        }
+    }
+}
+
+/// A small section title in the prompt.
+struct SectionHeader: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text.uppercased())
+            .font(.caption2.weight(.semibold))
+            .kerning(0.6)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+    }
+}
+
+/// The label column of the prompt's details ("Key", "Command", …).
+struct FieldLabel: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    static let width: CGFloat = 58
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            // Fixed so the context and choice sections line up.
+            .frame(width: Self.width, alignment: .trailing)
+    }
+}
+
+/// A rounded, tinted label with an icon, for one fact in the prompt.
+struct Pill<Content: View>: View {
+    let icon: String?
+    let tint: Color
+    var help: String = ""
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+            }
+            content
+        }
+        .font(.callout)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Capsule().fill(tint.opacity(0.13)))
+        .overlay(Capsule().strokeBorder(tint.opacity(0.25), lineWidth: 0.5))
+        .help(help)
+    }
+}
+
+/// The key, coloured by where it lives.
+struct KeyPill: View {
+    let name: String
+    let fingerprint: String
+    let hardware: String?
+    let device: String?
+
+    var body: some View {
+        let (icon, tint, kind): (String, Color, String) = switch hardware {
+        case nil: ("key.horizontal.fill", .blue, "Encrypted to this Mac")
+        case HardwareKeyKind.secureEnclave: ("lock.laptopcomputer", .green, "In this Mac's Secure Enclave")
+        case HardwareKeyKind.piv: ("key.radiowaves.forward", .orange, "On \(device ?? "a YubiKey")")
+        default: ("cpu", .teal, "On \(device ?? "a hardware key")")
+        }
+        Pill(icon: icon, tint: tint, help: "\(kind)\n\(fingerprint)") {
+            Text(name).fontWeight(.medium).lineLimit(1)
+        }
+    }
+}
+
+/// What was run: the program by name (full path and command on hover).
+struct CommandPill: View {
+    let process: ProcessEntry
+
+    var body: some View {
+        Pill(icon: nil, tint: .gray,
+             help: process.commandLine + (process.path.map { "\n\($0)" } ?? "")) {
+            (Text(process.commandName).fontWeight(.semibold)
+             + Text(process.shortArguments.isEmpty ? "" : " " + process.shortArguments))
+                .font(.callout.monospaced())
+                .lineLimit(1).truncationMode(.tail)
+        }
     }
 }
 
@@ -966,21 +1050,27 @@ struct SignerBadge: View {
 }
 
 /// "Sign in to github.com", "Sign a git commit", …
-func actionText(_ op: Operation, _ dest: Destination?) -> String {
+/// "wants to sign in to **github.com** as **git**": the request after the
+/// caller's name, with what it's for in the primary colour.
+func requestText(_ r: ApprovalRequest) -> Text {
+    func plain(_ s: String) -> Text { Text(s).foregroundColor(.secondary) }
+    func strong(_ s: String) -> Text { Text(s).fontWeight(.semibold).foregroundColor(.primary) }
+    let op = r.operation, dest = r.destination
+    var text: Text
     switch op.kind {
     case "auth":
-        let forwarded = dest?.forwarded == true ? " (forwarded)" : ""
-        if let user = op.user, !user.isEmpty {
-            if let host = dest?.hostName { return "Sign in as \(user)@\(host)\(forwarded)" }
-            return "Sign in as \(user) to \(dest == nil ? "a server" : "an unknown server")\(forwarded)"
-        }
-        let host = dest.map { $0.hostName ?? "an unknown server" } ?? "a server"
-        return "Sign in to \(host)\(forwarded)"
+        text = plain("wants to sign in to ")
+            + strong(dest.map { $0.hostName ?? "an unknown server" } ?? "a server")
+        if let user = op.user, !user.isEmpty { text = text + plain(" as ") + strong(user) }
+        if dest?.forwarded == true { text = text + plain(" (forwarded)") }
     case "sshsig":
-        return op.namespace == "git" ? "Sign a git commit" : "Sign data (\(op.namespace ?? "?"))"
+        text = op.namespace == "git"
+            ? plain("wants to sign a ") + strong("git commit")
+            : plain("wants to sign ") + strong("data") + plain(" (\(op.namespace ?? "?"))")
     default:
-        return "Sign something unrecognised"
+        text = plain("wants to sign ") + strong("something unrecognised")
     }
+    return text.font(.body)
 }
 
 /// The system's embedded Touch ID glyph, driven by `context.evaluatePolicy`.

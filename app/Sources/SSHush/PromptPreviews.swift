@@ -1,7 +1,8 @@
 // Dev aid: `SSHush --render-prompt-previews DIR` draws the approval prompt,
-// the process-chain popover and a process's details from sample data into
-// PNGs, then quits (without starting the agent). For checking layout
-// without triggering real requests.
+// the process-chain popover, a process's details and the YubiKey panels from
+// sample data into PNGs, then quits (without starting the agent). For
+// checking layout without triggering real requests. The live versions are in
+// the debug menu (DebugScreens.swift).
 
 import AppKit
 import SwiftUI
@@ -40,10 +41,33 @@ enum PromptPreviews {
         let model4 = PromptModel(kind: .approve(plain), needsTouchID: true, embeddedTouchID: true)
         render(PromptView(model: model4, touchIDView: touch), to: dir.appendingPathComponent("prompt-norepo.png"))
 
+        // A YubiKey key; the command run by full path, with a home-folder path argument.
+        var yubikey = request
+        yubikey.keyName = "CF large key"
+        yubikey.keyHardware = HardwareKeyKind.piv
+        yubikey.keyDevice = "YubiKey 5 (12345678)"
+        yubikey.caller.processes[1].args = ["/opt/homebrew/bin/git", "-C", NSHomeDirectory() + "/code/example-repo", "push", "origin", "main"]
+        let model5 = PromptModel(kind: .approve(yubikey), needsTouchID: true, embeddedTouchID: true)
+        render(PromptView(model: model5, touchIDView: touch), to: dir.appendingPathComponent("prompt-yubikey.png"))
+
+        var enclave = plain
+        enclave.keyHardware = HardwareKeyKind.secureEnclave
+        let model6 = PromptModel(kind: .approve(enclave), needsTouchID: true, embeddedTouchID: true)
+        render(PromptView(model: model6, touchIDView: touch), to: dir.appendingPathComponent("prompt-enclave.png"))
+
         render(ProcessChainPopover(caller: request.caller, scrolls: false), to: dir.appendingPathComponent("chain.png"))
         render(ProcessChainPopover(caller: detached.caller, scrolls: false), to: dir.appendingPathComponent("chain-detached.png"))
         render(ProcessDetailView(process: request.caller.processes[1], isPeer: false, scrolls: false, back: {}).frame(width: 400),
                to: dir.appendingPathComponent("detail.png"))
+
+        // YubiKey "Touch" / "Plug in" panels (TouchHint).
+        for (name, kind, event) in [
+            ("hint-touch", TouchHint.Kind.touch, SampleData.yubiKeyEvent("touch_device", gitCommit: true)),
+            ("hint-touch-ssh", .touch, SampleData.yubiKeyEvent("touch_device", gitCommit: false)),
+            ("hint-plugin", .plugIn, SampleData.yubiKeyEvent("plug_in_device", gitCommit: true)),
+        ] {
+            render(TouchHint.view(kind, for: event, onCancel: kind == .plugIn ? {} : nil), to: dir.appendingPathComponent("\(name).png"))
+        }
         exit(0)
     }
 
@@ -60,7 +84,7 @@ enum PromptPreviews {
         print("wrote \(url.path)")
     }
 
-    private static func sampleRequest(repoDir: URL) -> ApprovalRequest {
+    static func sampleRequest(repoDir: URL) -> ApprovalRequest {
         func p(_ pid: Int32, _ name: String, _ path: String, _ args: [String], signer: String?, team: String? = nil,
                id: String? = nil, req: String? = nil) -> ProcessEntry {
             ProcessEntry(pid: pid, name: name, path: path, args: args, cwd: repoDir.path, bundleId: id, teamId: team,

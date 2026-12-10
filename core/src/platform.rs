@@ -140,6 +140,13 @@ pub struct ApprovalRequest {
     pub key_id: String,
     pub key_name: String,
     pub key_fingerprint: String,
+    /// Where the key lives, for showing it: None for a key SSHush holds
+    /// (encrypted to this Mac), else the hardware kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hardware: Option<crate::hardware::HardwareKind>,
+    /// The hardware device's name, e.g. "YubiKey 5 (12345678)".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_device: Option<String>,
     pub operation: Operation,
     pub destination: Option<Destination>,
     pub caller: CallerInfo,
@@ -181,6 +188,31 @@ pub enum Approval {
     Unavailable,
 }
 
+/// What the agent asks the platform for with [`Platform::ask_secret`].
+#[derive(Debug, Clone, Serialize)]
+pub struct SecretRequest {
+    pub key_id: String,
+    pub key_name: String,
+    /// e.g. "YubiKey 5 (12345678)".
+    pub device: String,
+    /// "use your SSH key “x” to sign a git commit".
+    pub reason: String,
+    /// Why the last PIN didn't work, e.g. "wrong PIN (2 tries left …)".
+    pub previous_error: Option<String>,
+    #[serde(flatten)]
+    pub request: DeviceRequest,
+}
+
+/// What a hardware key is about to be used for, so "Plug in / Touch your
+/// YubiKey" can say who's asking and why (a short form of the approval
+/// prompt).
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceRequest {
+    pub operation: Operation,
+    pub destination: Option<Destination>,
+    pub caller: CallerInfo,
+}
+
 /// Something worth showing in the menu bar's recent activity.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -204,6 +236,30 @@ pub enum Event {
         caller: CallerInfo,
     },
     Locked,
+    /// A hardware key's device isn't plugged in; the agent waits for it (see
+    /// `AgentConfig::device_wait`). The app shows "Plug in …" with a Cancel
+    /// button (`Agent::cancel_device_wait`).
+    PlugInDevice {
+        key_name: String,
+        device: String,
+        #[serde(flatten)]
+        request: DeviceRequest,
+    },
+    /// Done waiting for the device (plugged in, cancelled or timed out).
+    PlugInDone {
+        key_name: String,
+    },
+    /// A hardware key is waiting for a touch on its device (YubiKey).
+    TouchDevice {
+        key_name: String,
+        device: String,
+        #[serde(flatten)]
+        request: DeviceRequest,
+    },
+    /// Done waiting (signed, failed or timed out).
+    TouchDone {
+        key_name: String,
+    },
     /// The list of remembered approvals changed (granted, revoked, expired).
     ApprovalsChanged,
 }
@@ -230,6 +286,14 @@ pub trait Platform: DeviceDecapsulator + Send + Sync {
     /// locks held; may block for Touch ID or a PIN.
     fn hardware_sign(&self, _request: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareError> {
         Err(HardwareError::Unavailable("this platform has no hardware keys".into()))
+    }
+
+    /// Ask the user for a hardware key's secret (its YubiKey PIN), for keys
+    /// set to "ask each session" (`Factor::Pin` per unlock, not sealed). The
+    /// agent keeps it only as a session-key copy until the keys lock. None =
+    /// cancelled. Called without core locks held; blocks for the prompt.
+    fn ask_secret(&self, _request: &SecretRequest) -> Option<zeroize::Zeroizing<String>> {
+        None
     }
 
     /// Whether the key's device is there right now (a YubiKey plugged in).

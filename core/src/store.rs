@@ -21,7 +21,7 @@ use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::hardware::{self, HardwareKey, KeyBackend};
+use crate::hardware::{self, Factor, HardwareKey, HardwareKind, KeyBackend};
 use crate::hybrid::{self, DeviceIdentity, DevicePublicKey};
 use crate::policy::KeyPolicy;
 
@@ -134,6 +134,13 @@ fn new_id() -> String {
 
 /// Write via a temp file + fsync + rename, so a crash never leaves a
 /// half-written key file.
+/// A hardware key whose secret (a PIN) is separate from its handle, so it
+/// can be saved or not. Not Secure Enclave keys: their handle *is* the
+/// sealed secret, and dropping it would destroy the key.
+fn has_separate_secret(hw: &HardwareKey) -> bool {
+    hw.kind != HardwareKind::SecureEnclave && !hw.handle.is_empty()
+}
+
 fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension(format!("tmp-{}", new_id()));
@@ -238,6 +245,10 @@ impl Store {
     /// Register a hardware-resident key the platform just created (or found
     /// on a device). `algorithm` and `public_key` are the device's native
     /// form, see [`hardware::public_key_from_device`].
+    ///
+    /// If `hardware.sealed`, `secret` is stored encrypted in `<id>.age` (see
+    /// [`HardwareKey::sealed`]). With no `secret`, the handle itself is the
+    /// secret and is moved there (Secure Enclave keys).
     pub fn add_hardware(
         &self,
         name: &str,
@@ -245,14 +256,17 @@ impl Store {
         algorithm: &str,
         public_key: &[u8],
         mut hardware: HardwareKey,
+        secret: Option<&str>,
     ) -> Result<KeyInfo, StoreError> {
         let public = hardware::public_key_from_device(algorithm, public_key, comment)?;
         let (id, name, fingerprint) = self.new_entry(&public, name)?;
+        hardware.secret_rejected = false;
         if hardware.sealed {
-            let handle = Zeroizing::new(std::mem::take(&mut hardware.handle));
-            let encrypted =
-                hybrid::encrypt_to_device(&self.device, handle.as_bytes()).map_err(StoreError::Encrypt)?;
-            write_atomic(&self.path(&id, "age"), &encrypted, 0o600)?;
+            let secret = match secret {
+                Some(s) => Zeroizing::new(s.to_string()),
+                None => Zeroizing::new(std::mem::take(&mut hardware.handle)),
+            };
+            self.seal(&id, &secret)?;
         }
         let meta = KeyMeta {
             id: id.clone(),
@@ -281,6 +295,14 @@ impl Store {
             return Err(StoreError::Duplicate(existing.meta.name));
         }
         Ok((new_id(), name.to_string(), fingerprint))
+    }
+
+    /// The name of the stored key with this public key, if any. Lets
+    /// callers refuse a duplicate before doing anything costly (like
+    /// spending a YubiKey PIN try).
+    pub fn existing_name(&self, public: &PublicKey) -> Result<Option<String>, StoreError> {
+        let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
+        Ok(self.list()?.into_iter().find(|k| k.meta.fingerprint == fingerprint).map(|k| k.meta.name))
     }
 
     fn info(&self, id: &str) -> Result<KeyInfo, StoreError> {
@@ -323,8 +345,65 @@ impl Store {
         Ok(PrivateKey::from_openssh(pem)?)
     }
 
-    /// The decrypted `<id>.age`: an OpenSSH key, or a sealed hardware
-    /// handle. For the agent only; never exposed through the FFI.
+    fn seal(&self, id: &str, secret: &str) -> Result<(), StoreError> {
+        let encrypted = hybrid::encrypt_to_device(&self.device, secret.as_bytes()).map_err(StoreError::Encrypt)?;
+        Ok(write_atomic(&self.path(id, "age"), &encrypted, 0o600)?)
+    }
+
+    /// Save a YubiKey key's PIN: replace the sealed one (changed or
+    /// rejected), or start saving it for a key set to "ask each session".
+    /// Clears `secret_rejected`.
+    pub fn set_hardware_secret(&self, id: &str, secret: &str) -> Result<KeyInfo, StoreError> {
+        let mut meta = self.meta(id)?;
+        let Some(hw) = meta.hardware.as_mut().filter(|hw| has_separate_secret(hw)) else {
+            return Err(StoreError::NotFound(format!("{id} (only YubiKey keys have a PIN)")));
+        };
+        hw.secret_rejected = false;
+        hw.sealed = true;
+        for f in &mut hw.interaction.per_unlock {
+            if *f == Factor::Pin {
+                *f = Factor::UserPresence; // the Touch ID that opens the saved PIN
+            }
+        }
+        self.seal(id, secret)?;
+        self.save_meta(&meta)?;
+        self.info(id)
+    }
+
+    /// Stop saving a YubiKey key's PIN: delete the sealed copy and ask for
+    /// it once per session instead.
+    pub fn forget_hardware_secret(&self, id: &str) -> Result<KeyInfo, StoreError> {
+        let mut meta = self.meta(id)?;
+        let Some(hw) = meta.hardware.as_mut().filter(|hw| has_separate_secret(hw) && hw.sealed) else {
+            return Err(StoreError::NotFound(format!("{id} (no saved PIN)")));
+        };
+        hw.sealed = false;
+        hw.secret_rejected = false;
+        for f in &mut hw.interaction.per_unlock {
+            if *f == Factor::UserPresence {
+                *f = Factor::Pin;
+            }
+        }
+        self.save_meta(&meta)?;
+        let age = self.path(id, "age");
+        if age.exists() {
+            fs::remove_file(age)?;
+        }
+        self.info(id)
+    }
+
+    /// The device refused the sealed secret: stop using it (see
+    /// [`HardwareKey::secret_rejected`]).
+    pub fn mark_secret_rejected(&self, id: &str) -> Result<(), StoreError> {
+        let mut meta = self.meta(id)?;
+        if let Some(hw) = meta.hardware.as_mut() {
+            hw.secret_rejected = true;
+        }
+        self.save_meta(&meta)
+    }
+
+    /// The decrypted `<id>.age`: an OpenSSH key, or a hardware key's sealed
+    /// secret. For the agent only; never exposed through the FFI.
     pub(crate) fn decrypt(&self, id: &str, identity: &DeviceIdentity<'_>) -> Result<Zeroizing<Vec<u8>>, StoreError> {
         let encrypted = fs::read(self.path(id, "age")).map_err(|_| StoreError::NotFound(id.into()))?;
         Ok(Zeroizing::new(age::decrypt(identity, &encrypted).map_err(|_| StoreError::Decrypt)?))
@@ -494,7 +573,7 @@ mod tests {
         let hw = SoftPlatform::new(SoftwareDevice::generate(), ApproveMode::Deny);
         let (point, key) = hw.create_hardware_key(false).unwrap();
 
-        let info = store.add_hardware(" Laptop ", "me@mac", "ecdsa-sha2-nistp256", &point, key.clone()).unwrap();
+        let info = store.add_hardware(" Laptop ", "me@mac", "ecdsa-sha2-nistp256", &point, key.clone(), None).unwrap();
         assert_eq!(info.meta.name, "Laptop");
         assert_eq!(info.meta.algorithm, "ecdsa-sha2-nistp256");
         assert!(info.public_key.starts_with("ecdsa-sha2-nistp256 ") && info.public_key.ends_with(" me@mac"));
@@ -518,7 +597,7 @@ mod tests {
         // A device-gated key (every signature) keeps its handle in the clear.
         let (point2, strict) = hw.create_hardware_key(true).unwrap();
         assert!(!strict.sealed);
-        let info2 = store.add_hardware("strict", "", "ecdsa-sha2-nistp256", &point2, strict.clone()).unwrap();
+        let info2 = store.add_hardware("strict", "", "ecdsa-sha2-nistp256", &point2, strict.clone(), None).unwrap();
         assert_eq!(info2.meta.hardware, Some(strict));
         assert!(!dir.path().join("keys").join(format!("{}.age", info2.meta.id)).exists());
         store.delete(&info2.meta.id).unwrap();
@@ -527,13 +606,47 @@ mod tests {
         assert!(matches!(store.export_openssh(&info.meta.id, &identity, "pass"), Err(StoreError::NotExportable(_))));
         assert!(store.meta(&info.meta.id).unwrap().exports.is_empty());
         assert!(matches!(
-            store.add_hardware("again", "", "ecdsa-sha2-nistp256", &point, key),
+            store.add_hardware("again", "", "ecdsa-sha2-nistp256", &point, key, None),
             Err(StoreError::Duplicate(_))
         ));
         // Software keys say they're exportable.
         assert!(store.generate("soft", "").unwrap().exportable);
         store.delete(&info.meta.id).unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_yubikey_pin_can_be_saved_or_asked_each_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let (point, _) = crate::softplatform::SoftPlatform::new(SoftwareDevice::generate(), crate::softplatform::ApproveMode::Deny)
+            .create_hardware_key(false)
+            .unwrap();
+        let hw = HardwareKey {
+            kind: HardwareKind::Piv,
+            handle: "12345678/9a".into(),
+            sealed: false,
+            secret_rejected: false,
+            device: Some("YubiKey 5 (12345678)".into()),
+            interaction: hardware::Interaction { per_unlock: vec![Factor::Pin], per_signature: vec![Factor::Touch] },
+        };
+        let id = store.add_hardware("yk", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap().meta.id;
+        let age = dir.path().join("keys").join(format!("{id}.age"));
+        assert!(!age.exists());
+        assert!(store.forget_hardware_secret(&id).is_err(), "nothing saved to forget");
+
+        let saved = store.set_hardware_secret(&id, "123456").unwrap().meta.hardware.unwrap();
+        assert!(saved.sealed && age.exists());
+        assert_eq!(saved.interaction.per_unlock, vec![Factor::UserPresence], "Touch ID opens it now");
+        assert_eq!(saved.handle, "12345678/9a");
+        let identity = DeviceIdentity { public: device.public_key(), decapsulator: &device, reason: "test".into() };
+        assert_eq!(store.decrypt(&id, &identity).unwrap().as_slice(), b"123456");
+
+        let asked = store.forget_hardware_secret(&id).unwrap().meta.hardware.unwrap();
+        assert!(!asked.sealed && !age.exists());
+        assert_eq!(asked.interaction.per_unlock, vec![Factor::Pin]);
+        assert_eq!(asked.interaction.per_signature, vec![Factor::Touch]);
     }
 
     #[test]
