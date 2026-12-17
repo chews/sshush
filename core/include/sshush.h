@@ -118,6 +118,11 @@ char *sshush_agent_forget_hardware_secret(const SshushAgent *agent, const char *
 // Fails for hardware keys (KeyInfo.exportable == false).
 char *sshush_agent_export_openssh(const SshushAgent *agent, const char *key_id,
                               const char *passphrase);
+// Move keys to another Mac. request_json: {"key_ids": [...], "recipient":
+// "age1tagpq1...", "from": "<this Mac's name>"}. {"ok": "<armored age file>"}
+char *sshush_agent_export_transfer(const SshushAgent *agent, const char *request_json);
+// Import a file from sshush_agent_export_transfer. {"ok": ImportReport}
+char *sshush_agent_import_transfer(const SshushAgent *agent, const char *file);
 char *sshush_agent_delete_key(const SshushAgent *agent, const char *key_id);
 // name and policy_json (a KeyPolicy) may each be NULL to leave unchanged.
 char *sshush_agent_update_key(const SshushAgent *agent, const char *key_id,

@@ -594,6 +594,118 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: Moving keys between Macs (transfer.rs)
+
+    /// This Mac's name, shown on the other Mac ("imported from …").
+    static var macName: String { Host.current().localizedName ?? "a Mac" }
+
+    /// Encrypt `keys` (and their settings) to another Mac's code. One
+    /// Touch ID covers every key that leaves; YubiKey and Secure Enclave keys
+    /// only send settings, so with none of the others there's no prompt.
+    /// Calls `done` on the main thread with the file's text, or nil
+    /// (cancelled, or an error was shown).
+    func moveKeys(_ keys: [KeyInfo], to recipient: String, done: @escaping (String?) -> Void) {
+        guard let agent else { return done(nil) }
+        let ids = keys.map(\.id)
+        let leaving = keys.filter(\.exportable).map { "“\($0.name)”" }
+        let reason = "send " + ListFormatter.localizedString(byJoining: leaving) + " to another Mac"
+        let bridge = self.bridge
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Result { () -> String? in
+                let export = { try agent.exportTransfer(keyIds: ids, recipient: recipient, from: Self.macName) }
+                return leaving.isEmpty ? try export() : try bridge.oneTouch(reason: reason, export)
+            }
+            DispatchQueue.main.async {
+                self.refresh()
+                switch outcome {
+                case .success(let text): done(text)
+                case .failure(let error):
+                    self.showError("Couldn't move the keys", error)
+                    done(nil)
+                }
+            }
+        }
+    }
+
+    /// "Import from Another Mac…": shows this Mac's code, then takes a file
+    /// or copied text made for it.
+    func importFromAnotherMac() {
+        guard let code = deviceRecipient else { return }
+        let armorHeader = "-----BEGIN AGE ENCRYPTED FILE-----"
+        let copied = NSPasteboard.general.string(forType: .string)
+            .flatMap { $0.contains(armorHeader) ? $0 : nil }
+        let text: String
+        switch Prompts.importFromMac(code: code, hasCopiedFile: copied != nil) {
+        case .cancel: return
+        case .copied: text = copied!
+        case .file:
+            let panel = NSOpenPanel()
+            panel.title = "Choose the file from your other Mac"
+            panel.allowsMultipleSelection = false
+            NSApp.activate(ignoringOtherApps: true)
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do { text = try String(contentsOf: url, encoding: .utf8) } catch {
+                return showError("Couldn't read \(url.lastPathComponent)", error)
+            }
+        }
+        guard let agent else { return }
+        // Just the armored block, in case it came with other text around it.
+        let footer = "-----END AGE ENCRYPTED FILE-----"
+        var file = text
+        if let start = text.range(of: armorHeader), let end = text.range(of: footer, range: start.upperBound..<text.endIndex) {
+            file = String(text[start.lowerBound..<end.upperBound]) + "\n"
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Result { try agent.importTransfer(file) }
+            DispatchQueue.main.async {
+                self.refresh()
+                switch outcome {
+                case .success(let report): self.finishImport(report)
+                case .failure(let error): self.showError("Couldn't import the keys", error)
+                }
+            }
+        }
+    }
+
+    private func finishImport(_ report: TransferReport) {
+        let lines = report.keys.map { item -> String in
+            switch (item.outcome, item.kind) {
+            case ("already_here", _):
+                return "“\(item.name)”: already on this Mac\(item.existingName.map { $0 == item.name ? "" : " as “\($0)”" } ?? "")."
+            case ("needs_new_key", _):
+                return "“\(item.name)”: made in the other Mac's Secure Enclave, so it can't move."
+            case (_, "piv"):
+                return "“\(item.name)”: added. Plug in the YubiKey; SSHush asks for its PIN once a session until you save it in the key's settings."
+            default:
+                return "“\(item.name)”: added, with its servers and rules."
+            }
+        }
+        Prompts.message(title: "Keys from \(report.from)", message: lines.joined(separator: "\n\n"))
+
+        let templates = report.keys.filter { $0.outcome == "needs_new_key" }
+        guard !templates.isEmpty else { return }
+        let names = ListFormatter.localizedString(byJoining: templates.map { "“\($0.name)”" })
+        guard Prompts.confirm(
+            title: templates.count == 1 ? "Create a replacement for \(names)?" : "Create replacements for \(names)?",
+            message: "SSHush can make \(templates.count == 1 ? "a new key" : "new keys") in this Mac's Secure Enclave with the same name, servers and rules. Add \(templates.count == 1 ? "its public key" : "their public keys") to those servers before using \(templates.count == 1 ? "it" : "them").",
+            confirm: templates.count == 1 ? "Create Key" : "Create Keys")
+        else { return }
+        guard let agent else { return }
+        let host = ProcessInfo.processInfo.hostName.replacingOccurrences(of: ".local", with: "")
+        for t in templates {
+            do {
+                let (publicKey, ref) = try EnclaveSigningKey.create(everySignature: t.everySignature ?? false)
+                let info = try agent.addHardwareKey(
+                    name: t.name, comment: "\(NSUserName())@\(host) (SSHush, Secure Enclave)",
+                    algorithm: EnclaveSigningKey.algorithm, publicKey: publicKey, hardware: ref)
+                if let policy = t.policy { try agent.updateKey(info.id, policy: policy) }
+            } catch {
+                showError("Couldn't create “\(t.name)”", error)
+            }
+        }
+        refresh()
+    }
+
     private func perform(_ what: String, _ body: (CoreAgent) throws -> Void) {
         guard let agent else { return }
         do { try body(agent) } catch { showError(what, error) }
@@ -740,6 +852,23 @@ final class PlatformBridge: CorePlatform {
     }
 
     private static let contextKey = "sshush.authenticatedContext"
+    private static let batchContextKey = "sshush.batchContext"
+
+    /// Runs `body` (core calls on this thread) with one Touch ID approval
+    /// covering every device-key unlock inside it, e.g. exporting several
+    /// keys at once. Nil = cancelled. Call off the main thread.
+    func oneTouch<T>(reason: String, _ body: () throws -> T) throws -> T? {
+        guard Self.userCanAnswer() else { return nil }
+        let outcome = ApprovalPrompt.ask(.unlock(reason: reason), needsTouchID: true)
+        guard outcome.answer != .deny, let context = outcome.context else { return nil }
+        let dict = Thread.current.threadDictionary
+        dict[Self.batchContextKey] = context
+        defer {
+            dict.removeObject(forKey: Self.batchContextKey)
+            context.invalidate()
+        }
+        return try body()
+    }
 
     /// False while the screen is locked or this user's session isn't the one
     /// on the console (fast user switching, login window).
@@ -775,6 +904,7 @@ final class PlatformBridge: CorePlatform {
     /// a fresh Touch ID prompt. Nil = cancelled / nobody can answer.
     private func takeOrAskContext(reason: String) -> LAContext? {
         let dict = Thread.current.threadDictionary
+        if let c = dict[Self.batchContextKey] as? LAContext { return c }
         if let c = dict[Self.contextKey] as? LAContext {
             dict.removeObject(forKey: Self.contextKey)
             return c
@@ -851,7 +981,9 @@ final class PlatformBridge: CorePlatform {
     func decapsulate(mlKemCiphertext: Data, p256Point: Data, reason: String) throws -> (Data, Data) {
         guard let device else { throw DeviceKeyError.failed("no device key") }
         guard let context = takeOrAskContext(reason: reason) else { throw DeviceKeyError.cancelled }
-        defer { context.invalidate() }  // one use; nothing long-lived
+        // One use, nothing long-lived; a `oneTouch` batch invalidates its own.
+        let batch = Thread.current.threadDictionary[Self.batchContextKey] as? LAContext
+        defer { if context !== batch { context.invalidate() } }
         let secrets = try device.decapsulate(mlKemCiphertext: mlKemCiphertext, p256Point: p256Point, context: context)
         sessionLock.withLock { unlocked = true }
         DispatchQueue.main.async { [weak self] in self?.model?.refresh() }

@@ -262,6 +262,11 @@ impl Agent {
         &self.store
     }
 
+    /// This Mac's device recipient public key.
+    pub fn device_public(&self) -> &DevicePublicKey {
+        &self.device
+    }
+
     pub fn device_identity(&self, reason: impl Into<String>) -> DeviceIdentity<'_> {
         DeviceIdentity {
             public: self.device.clone(),

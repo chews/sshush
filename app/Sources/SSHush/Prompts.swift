@@ -327,6 +327,44 @@ enum Prompts {
         return NewKey(name: name, kind: kind)
     }
 
+    enum ImportSource { case file, copied, cancel }
+
+    /// First step of "Import from Another Mac": this Mac's code to paste on
+    /// the other Mac (with Copy), then where the file is.
+    static func importFromMac(code: String, hasCopiedFile: Bool) -> ImportSource {
+        let alert = NSAlert()
+        alert.messageText = "Import from Another Mac"
+        alert.informativeText = "On the other Mac, open SSHush → Keys → Move to Another Mac…, choose the keys, and paste this Mac's code. Only this Mac can open the file it makes.\n\nThen bring the file here, or copy its text (Universal Clipboard works)."
+        let field = NSTextField(labelWithString: code)
+        field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        field.lineBreakMode = .byTruncatingMiddle
+        field.isSelectable = true
+        field.drawsBackground = true
+        field.backgroundColor = .textBackgroundColor
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        let copier = CommandCopier()
+        copier.commands = [code]
+        let copy = NSButton(title: "Copy Code", target: copier, action: #selector(CommandCopier.copy(_:)))
+        copy.controlSize = .small
+        copy.setContentHuggingPriority(.required, for: .horizontal)
+        let row = NSStackView(views: [field, copy])
+        row.alignment = .centerY
+        row.spacing = 6
+        row.frame = NSRect(x: 0, y: 0, width: 360, height: 24)
+        alert.accessoryView = row
+        alert.addButton(withTitle: "Choose File…")
+        if hasCopiedFile { alert.addButton(withTitle: "Use Copied Text") }
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        let response = withExtendedLifetime(copier) { alert.runModal() }
+        switch response {
+        case .alertFirstButtonReturn: return .file
+        case .alertSecondButtonReturn: return hasCopiedFile ? .copied : .cancel
+        default: return .cancel
+        }
+    }
+
     /// A pop-up menu of `options`; returns the chosen index, or nil if cancelled.
     static func choose(title: String, message: String, options: [String], confirm: String) -> Int? {
         let alert = NSAlert()

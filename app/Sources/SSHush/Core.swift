@@ -26,6 +26,27 @@ struct KeyPolicy: Codable, Equatable {
 struct ExportRecord: Codable, Hashable {
     var at: UInt64
     var format: String
+    /// "another-mac": the start of the other Mac's code.
+    var to: String?
+}
+
+/// What importing a file from another Mac did (`transfer.rs`).
+struct TransferReport: Codable {
+    var from: String
+    var keys: [Item]
+
+    struct Item: Codable {
+        var name: String
+        /// "software" | "piv" | "secure_enclave"
+        var kind: String
+        /// "imported" | "already_here" | "needs_new_key"
+        var outcome: String
+        var keyId: String?
+        var existingName: String?
+        /// For needs_new_key: the replacement's servers and rules.
+        var policy: KeyPolicy?
+        var everySignature: Bool?
+    }
 }
 
 struct KeyInfo: Codable, Identifiable, Hashable {
@@ -600,6 +621,23 @@ final class CoreAgent {
     /// Shows Touch ID.
     func exportOpenSSH(keyId: String, passphrase: String) throws -> String {
         try result(sshush_agent_export_openssh(handle, keyId, passphrase))
+    }
+
+    /// Encrypt keys and their settings to another Mac's code. Software keys
+    /// need Touch ID (see `PlatformBridge.oneTouch`). Returns armored text.
+    func exportTransfer(keyIds: [String], recipient: String, from: String) throws -> String {
+        struct Request: Encodable {
+            var keyIds: [String]
+            var recipient: String
+            var from: String
+        }
+        let json = String(decoding: try encoder.encode(Request(keyIds: keyIds, recipient: recipient, from: from)), as: UTF8.self)
+        return try result(sshush_agent_export_transfer(handle, json))
+    }
+
+    /// Open a file from another Mac (Touch ID) and add its keys.
+    func importTransfer(_ file: String) throws -> TransferReport {
+        try result(sshush_agent_import_transfer(handle, file))
     }
 
     func deleteKey(_ id: String) throws { _ = try result(sshush_agent_delete_key(handle, id), Bool.self) }

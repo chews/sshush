@@ -20,4 +20,5 @@ pub mod sessionbind;
 pub mod softplatform;
 pub mod sshconfig;
 pub mod store;
+pub mod transfer;
 pub mod wire;

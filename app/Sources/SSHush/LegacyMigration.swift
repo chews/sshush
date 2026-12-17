@@ -1,8 +1,8 @@
 // One-time move from the app's working name, Keyward, to SSHush.
 //
 // Moves the key store and device key (~/Library/Application Support/Keyward)
-// and the ssh/git helper folder (~/.keyward), points git's signing config at
-// the new helper, and carries over prompt preferences. The ssh config
+// and the ssh/git helper folder (~/.keyward), and carries over prompt
+// preferences. (git signing set up under Keyward needs turning on again.) The ssh config
 // Include is swapped by the core when the agent starts. Each step runs only
 // if the old item exists and the new one doesn't, so it never overwrites.
 
@@ -37,12 +37,7 @@ enum LegacyMigration {
             for name in ["agent.sock", "agent.lock"] {
                 try? fm.removeItem(at: newDir.appendingPathComponent(name))
             }
-            let oldSaved = newDir.appendingPathComponent("git-config-before-keyward.json")
-            if fm.fileExists(atPath: oldSaved.path), !fm.fileExists(atPath: GitSigning.savedConfig.path) {
-                try? fm.moveItem(at: oldSaved, to: GitSigning.savedConfig)
-            }
         }
-        GitSigning.migrate(fromDir: oldDir)
     }
 
     /// Prompt preferences live under the bundle id, which changed.

@@ -178,6 +178,7 @@ struct MainWindow: View {
 struct KeysPane: View {
     @ObservedObject var model: AppModel
     @Binding var selection: KeyInfo.ID?
+    @ViewState private var moving = false
 
     var body: some View {
         HSplitView {
@@ -198,6 +199,8 @@ struct KeysPane: View {
                         Button { importKey() } label: { Label("Import a Key File…", systemImage: "square.and.arrow.down") }
                         Button { importFrom1Password() } label: { Label("Import from 1Password…", systemImage: "lock.rectangle.stack") }
                         Button { addYubiKey() } label: { Label("Use a Key on a YubiKey…", systemImage: "key.radiowaves.forward") }
+                        Divider()
+                        Button { model.importFromAnotherMac() } label: { Label("Import from Another Mac…", systemImage: "laptopcomputer.and.arrow.down") }
                     } label: {
                         Label("Add Key", systemImage: "plus")
                     }
@@ -205,6 +208,9 @@ struct KeysPane: View {
                     .fixedSize()
                     .help("Create a key, import one, or use one on a YubiKey")
                     Spacer()
+                    Button { moving = true } label: { Image(systemName: "square.and.arrow.up") }
+                        .help("Move to Another Mac…")
+                        .disabled(model.keys.isEmpty)
                 }
                 .padding(8)
             }
@@ -224,12 +230,16 @@ struct KeysPane: View {
                         Button("Import Existing Key…") { importKey() }
                         Button("Import from 1Password…") { importFrom1Password() }
                         Button("Use a Key on a YubiKey…") { addYubiKey() }
+                        Button("Import from Another Mac…") { model.importFromAnotherMac() }
                     }
                 } else {
                     ContentUnavailableView("Select a key", systemImage: "key.horizontal")
                 }
             }
             .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .sheet(isPresented: $moving) {
+            MoveKeysSheet(model: model, preselected: selection.map { [$0] } ?? [])
         }
     }
 
@@ -296,6 +306,7 @@ struct KeyDetail: View {
     let key: KeyInfo
     @ViewState private var name: String = ""
     @ViewState private var addingHost = false
+    @ViewState private var moving = false
     /// Test results by server name ("git" for the signing test).
     @ViewState private var tests: [String: TestResult] = [:]
     @ViewState private var running: Set<String> = []
@@ -456,8 +467,9 @@ struct KeyDetail: View {
 
             Section {
                 HStack {
+                    Button("Move to Another Mac…") { moving = true }
                     if key.exportable {
-                        Button("Export…") { model.export(key) }
+                        Button("Export as File…") { model.export(key) }
                     }
                     Spacer()
                     Button("Delete Key…", role: .destructive) { model.delete(key) }
@@ -476,6 +488,9 @@ struct KeyDetail: View {
         }
         .formStyle(.grouped)
         .onAppear { name = key.name }
+        .sheet(isPresented: $moving) {
+            MoveKeysSheet(model: model, preselected: [key.id])
+        }
         .sheet(isPresented: $addingHost) {
             AddHostSheet { hosts in
                 var p = key.policy
@@ -722,6 +737,8 @@ struct SetupPane: View {
 
     var body: some View {
         Form {
+            LoginItemSection()
+
             Section {
                 switch model.sshSetup?.include {
                 case .installed:
@@ -744,15 +761,26 @@ struct SetupPane: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("Git commit signing") {
+            Section {
                 if let id = model.gitSigning.keyId, let key = model.keys.first(where: { $0.id == id }) {
-                    Label("Commits and tags are signed with “\(key.name)”", systemImage: "checkmark.seal.fill")
-                        .foregroundStyle(.green)
+                    if model.gitSigning.overridden.isEmpty {
+                        Label("Commits and tags are signed with “\(key.name)”", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Your git config overrides SSHush's \(model.gitSigning.overridden.joined(separator: ", ")). Remove \(model.gitSigning.overridden.count == 1 ? "it" : "them") from ~/.gitconfig, or move SSHush's [include] below \(model.gitSigning.overridden.count == 1 ? "it" : "them").",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
                     Button("Stop Signing Commits with SSHush") { model.stopSigningCommits() }
                 } else {
                     Text("Not set up. Choose a key in Keys and click “Sign My Git Commits with This Key”.")
                         .foregroundStyle(.secondary)
                 }
+            } header: {
+                Text("Git commit signing")
+            } footer: {
+                Text("Adds one [include] line to ~/.gitconfig, pointing to a file SSHush keeps for this Mac (\((GitSigning.managedConfig.path as NSString).abbreviatingWithTildeInPath)). The line is safe to keep in dotfiles shared with other Macs.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             if let setup = model.sshSetup {

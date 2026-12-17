@@ -90,6 +90,10 @@ impl KeyMeta {
 pub struct ExportRecord {
     pub at: u64,
     pub format: String,
+    /// Where it went, if known: for "another-mac", the start of the target
+    /// Mac's recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 /// When a key was last used, kept apart from `KeyMeta` (its own file) so
@@ -255,11 +259,23 @@ impl Store {
         comment: &str,
         algorithm: &str,
         public_key: &[u8],
-        mut hardware: HardwareKey,
+        hardware: HardwareKey,
         secret: Option<&str>,
     ) -> Result<KeyInfo, StoreError> {
         let public = hardware::public_key_from_device(algorithm, public_key, comment)?;
-        let (id, name, fingerprint) = self.new_entry(&public, name)?;
+        self.add_hardware_public(name, &public, hardware, secret)
+    }
+
+    /// [`Self::add_hardware`] with the public key already in SSH form (e.g.
+    /// a YubiKey key brought over from another Mac).
+    pub fn add_hardware_public(
+        &self,
+        name: &str,
+        public: &PublicKey,
+        mut hardware: HardwareKey,
+        secret: Option<&str>,
+    ) -> Result<KeyInfo, StoreError> {
+        let (id, name, fingerprint) = self.new_entry(public, name)?;
         hardware.secret_rejected = false;
         if hardware.sealed {
             let secret = match secret {
@@ -300,6 +316,14 @@ impl Store {
     /// The name of the stored key with this public key, if any. Lets
     /// callers refuse a duplicate before doing anything costly (like
     /// spending a YubiKey PIN try).
+    /// Replace a key's policy (servers and rules).
+    pub fn set_policy(&self, id: &str, policy: KeyPolicy) -> Result<KeyInfo, StoreError> {
+        let mut meta = self.meta(id)?;
+        meta.policy = policy;
+        self.save_meta(&meta)?;
+        self.info(id)
+    }
+
     pub fn existing_name(&self, public: &PublicKey) -> Result<Option<String>, StoreError> {
         let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
         Ok(self.list()?.into_iter().find(|k| k.meta.fingerprint == fingerprint).map(|k| k.meta.name))
@@ -427,6 +451,7 @@ impl Store {
         meta.exports.push(ExportRecord {
             at: now(),
             format: "openssh-passphrase".into(),
+            to: None,
         });
         self.save_meta(&meta)?;
         Ok(pem)

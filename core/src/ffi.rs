@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 use crate::agent::{Agent, AgentConfig};
 use crate::hardware::{HardwareError, HardwareKey, HardwareKind, HardwareSignRequest};
 use crate::piv;
+use crate::transfer;
 use crate::hybrid::{DeviceDecapsulator, DevicePublicKey, SharedSecrets};
 use crate::platform::{Approval, ApprovalRequest, CallerInfo, Event, Peer, Platform, SecretRequest};
 use crate::policy::KeyPolicy;
@@ -688,6 +689,61 @@ pub unsafe extern "C" fn sshush_agent_export_openssh(
     let identity = a.agent.device_identity(format!("export your SSH key “{name}”"));
     match a.agent.store().export_openssh(id, &identity, pass) {
         Ok(pem) => ok(pem.as_str()),
+        Err(e) => err(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ExportTransfer {
+    key_ids: Vec<String>,
+    /// The other Mac's `age1tagpq1…` recipient.
+    recipient: String,
+    /// This Mac's name, shown on the other Mac.
+    from: String,
+}
+
+/// Encrypt keys and their settings to another Mac (see `transfer.rs`).
+/// `request_json`: `{"key_ids": [...], "recipient", "from"}`. Asks for
+/// Touch ID once per software key unless the app holds one approval for the
+/// whole call. `{"ok": "<armored age file>"}`
+///
+/// # Safety
+/// `agent` must be a live handle; `request_json` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_export_transfer(
+    agent: *const SshushAgent,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(json) = (unsafe { str_arg(request_json) }) else { return err("request is required") };
+    let req: ExportTransfer = match serde_json::from_str(json) {
+        Ok(r) => r,
+        Err(e) => return err(format!("invalid request: {e}")),
+    };
+    let n = req.key_ids.len();
+    let identity = a.agent.device_identity(format!("move {n} key{} to another Mac", if n == 1 { "" } else { "s" }));
+    let store = a.agent.store();
+    match transfer::export(store, a.agent.device_public(), &req.key_ids, &req.recipient, &req.from, &identity) {
+        Ok(file) => ok(file.as_str()),
+        Err(e) => err(e),
+    }
+}
+
+/// Open a transfer file made for this Mac (Touch ID) and add its keys.
+/// `{"ok": ImportReport}`
+///
+/// # Safety
+/// `agent` must be a live handle; `file` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_import_transfer(agent: *const SshushAgent, file: *const c_char) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(file) = (unsafe { str_arg(file) }) else { return err("file is required") };
+    let identity = a.agent.device_identity("import keys from another Mac");
+    match transfer::import(a.agent.store(), file.as_bytes(), &identity) {
+        Ok(report) => {
+            a.sync_ssh_config();
+            ok(report)
+        }
         Err(e) => err(e),
     }
 }
