@@ -2,6 +2,7 @@
 name = "sshush-core"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 age = { version = "0.13", features = ["armor"] }

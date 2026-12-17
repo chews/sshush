@@ -92,3 +92,7 @@ scripts/test-with-openssh.sh    # end-to-end against real ssh/sshd (temp dir onl
 pnpm install && pnpm dev:website
 pnpm deploy:website             # build + deploy to Cloudflare Workers
 ```
+
+## License
+
+[MIT](LICENSE)
