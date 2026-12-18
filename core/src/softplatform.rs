@@ -119,6 +119,16 @@ impl SoftPlatform {
         Ok((sk.verifying_key().to_sec1_point(false).as_bytes().to_vec(), key))
     }
 
+    /// Sign with a stand-in hardware key directly, skipping prompts and
+    /// PINs (tests: approving a key's settings during setup).
+    pub fn sign_with_handle(&self, handle: &str, data: &[u8]) -> Option<Vec<u8>> {
+        use p256::ecdsa::signature::Signer as _;
+        let secret = self.hardware_secret(handle)?;
+        let sk = p256::ecdsa::SigningKey::from_slice(secret.as_ref()).ok()?;
+        let sig: p256::ecdsa::Signature = sk.sign(data);
+        Some(sig.to_bytes().to_vec())
+    }
+
     fn hardware_secret(&self, handle: &str) -> Option<Zeroizing<[u8; 32]>> {
         if let Some(s) = self.hardware.lock().unwrap().get(handle) {
             return Some(s.clone());

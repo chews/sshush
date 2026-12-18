@@ -255,12 +255,17 @@ pub fn import(store: &Store, file: &[u8], identity: &DeviceIdentity<'_>) -> Resu
                 if key.public_key().fingerprint(HashAlg::Sha256) != public.fingerprint(HashAlg::Sha256) {
                     return Err(TransferError::NotATransfer);
                 }
-                store.import_openssh(private_key, None, &entry.name, Some(source.clone()))?
+                let info = store.import_openssh(private_key, None, &entry.name, Some(source.clone()))?;
+                // The key is in hand, so its settings arrive approved.
+                store.save_settings_with(&info.meta.id, &key, &info.meta.name, &entry.policy)?
             }
-            EntryKind::Piv { hardware } => store.add_hardware_public(&entry.name, &public, portable_piv(hardware), None)?,
+            EntryKind::Piv { hardware } => {
+                // Approved on this Mac once the YubiKey signs them (in the app).
+                let info = store.add_hardware_public(&entry.name, &public, portable_piv(hardware), None)?;
+                store.set_policy(&info.meta.id, entry.policy.clone())?
+            }
             EntryKind::SecureEnclave { .. } => unreachable!(),
         };
-        store.set_policy(&info.meta.id, entry.policy.clone())?;
         item.key_id = Some(info.meta.id);
         report.keys.push(item);
     }
@@ -368,6 +373,7 @@ mod tests {
         assert_eq!(on_b.len(), 3);
         let laptop = on_b.iter().find(|k| k.meta.name == "laptop").unwrap();
         assert_eq!(laptop.meta.policy, github());
+        assert_eq!(laptop.settings, crate::settings::SettingsState::Approved);
         assert_eq!(laptop.meta.imported_from.as_deref(), Some("another Mac (Mac A)"));
         let key = b.store.unlock(&laptop.meta.id, &b.identity()).unwrap();
         assert_eq!(key.fingerprint(HashAlg::Sha256), original.fingerprint(HashAlg::Sha256));
@@ -375,6 +381,8 @@ mod tests {
         // The YubiKey key arrives without A's PIN: asked each session on B.
         let yk = on_b.iter().find(|k| k.meta.name == "yk").unwrap().meta.hardware.clone().unwrap();
         assert!(!yk.sealed && yk.handle == "12345678/9a");
+        let yk_info = on_b.iter().find(|k| k.meta.name == "yk").unwrap();
+        assert_eq!(yk_info.settings, crate::settings::SettingsState::Unapproved, "the YubiKey has to sign them");
         assert_eq!(yk.interaction.per_unlock, vec![Factor::Pin]);
 
         // Importing again changes nothing.

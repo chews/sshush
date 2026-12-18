@@ -61,6 +61,24 @@ with it:
 SSHUSH_SIGN_IDENTITY="My Code Signing Cert" scripts/build-app.sh --install
 ```
 
+## Changing settings from the command line (or an AI agent)
+
+`~/.sshush/settings.json` lists every key's name and policy (which servers
+it may be used with, git signing, and so on). Editing it doesn't change
+anything by itself: SSHush shows you exactly what changed, and only what you
+approve with Touch ID takes effect. That makes it safe to let an AI agent set
+up keys for you:
+
+```sh
+# 1. edit ~/.sshush/settings.json, then:
+~/.sshush/bin/sshush review --wait   # opens the review in SSHush; exits 0 approved, 1 rejected
+```
+
+The format and the rest of the commands (`status`, `keys`, `public-key`,
+`host-keys`) are documented in [docs/settings-file.md](docs/settings-file.md),
+which SSHush also writes to `~/.sshush/SETTINGS.md` so agents find it next to
+the file. Point your agent at it: "read ~/.sshush/SETTINGS.md".
+
 ## Uninstall
 
 1. In **Setup**, click *Stop Using SSHush with SSH* and *Stop Signing Commits
@@ -82,7 +100,7 @@ SSHUSH_SIGN_IDENTITY="My Code Signing Cert" scripts/build-app.sh --install
 | `core/` | Rust core: agent protocol, policy engine, key store (Cargo) |
 | `app/` | Swift menu bar app (SwiftPM), links the core via FFI |
 | `scripts/` | Build and manual test scripts |
-| `website/` | Marketing site for [sshu.sh](https://sshu.sh) (Astro, pnpm workspace) |
+| `website/` | Marketing site for [sshu.sh](https://sshu.sh) (Astro, pnpm workspace). A static Cloudflare Worker (`sshush-website`); Workers Builds deploys it on every push to `main` that touches `website/` |
 
 ```bash
 scripts/build-app.sh            # build core + app → build/SSHush.app

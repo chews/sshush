@@ -30,6 +30,40 @@ struct ExportRecord: Codable, Hashable {
     var to: String?
 }
 
+struct OutsideEdit: Codable, Equatable {
+    var name: String
+    var policy: KeyPolicy
+}
+
+/// What's waiting in ~/.sshush/settings.json (core: `settingsfile::Proposal`).
+struct SettingsProposal: Codable, Equatable {
+    var changes: [Change] = []
+    /// Mistakes that stop it being reviewed (shown to whoever edited it, by
+    /// the CLI; the app only mentions them).
+    var errors: [String] = []
+    /// Approving needs this: exactly the changes the user saw.
+    var digest: String?
+
+    struct Change: Codable, Equatable, Identifiable {
+        var id: String
+        var keyName: String
+        var name: String
+        var policy: KeyPolicy
+        var lines: [String]
+        /// The entry in the file, approved → proposed: "  " same, "- " removed,
+        /// "+ " added, "…" skipped.
+        var diff: [String] = []
+    }
+
+    var hasChanges: Bool { !changes.isEmpty && errors.isEmpty && digest != nil }
+}
+
+struct SignedSettings: Codable, Equatable {
+    var name: String
+    var policy: KeyPolicy
+    var signature: String
+}
+
 /// What importing a file from another Mac did (`transfer.rs`).
 struct TransferReport: Codable {
     var from: String
@@ -66,8 +100,17 @@ struct KeyInfo: Codable, Identifiable, Hashable {
     var hardware: HardwareKeyRef?
     /// False for hardware keys: they can never leave their device.
     var exportable: Bool
+    /// "approved" | "changed" (edited outside SSHush) | "unapproved"; the
+    /// agent only uses approved keys (core/src/settings.rs).
+    var settings: String
+    /// The last approved name and policy, signed by the key.
+    var signed: SignedSettings?
+    /// "changed": what the key's file says instead (ignored; `name` and
+    /// `policy` are the approved ones).
+    var outsideEdit: OutsideEdit?
 
     var isHardware: Bool { hardware != nil }
+    var needsReview: Bool { settings != "approved" }
 
     struct KeyUsage: Codable, Hashable {
         var lastUsed: UInt64?
@@ -76,7 +119,7 @@ struct KeyInfo: Codable, Identifiable, Hashable {
     }
 
     static func == (a: KeyInfo, b: KeyInfo) -> Bool {
-        a.id == b.id && a.name == b.name && a.policy == b.policy && a.usage == b.usage
+        a.id == b.id && a.name == b.name && a.policy == b.policy && a.usage == b.usage && a.settings == b.settings
     }
     func hash(into h: inout Hasher) { h.combine(id) }
 }
@@ -639,6 +682,20 @@ final class CoreAgent {
     func importTransfer(_ file: String) throws -> TransferReport {
         try result(sshush_agent_import_transfer(handle, file))
     }
+
+    /// The key signs its current settings (Touch ID / PIN / touch).
+    func approveSettings(_ id: String) throws { _ = try result(sshush_agent_approve_settings(handle, id), KeyInfo.self) }
+
+    /// Back to the last approved settings after an outside change.
+    func restoreSettings(_ id: String) throws { _ = try result(sshush_agent_restore_settings(handle, id), KeyInfo.self) }
+
+    /// What's waiting in the settings file (brings it up to date first).
+    func settingsProposal() throws -> SettingsProposal { try result(sshush_agent_settings_proposal(handle)) }
+
+    /// The keys sign the changes the user was shown (may prompt).
+    func approveSettingsFile(digest: String) throws { _ = try result(sshush_agent_approve_settings_file(handle, digest), Int.self) }
+
+    func rejectSettingsFile() throws { _ = try result(sshush_agent_reject_settings_file(handle), Bool.self) }
 
     func deleteKey(_ id: String) throws { _ = try result(sshush_agent_delete_key(handle, id), Bool.self) }
 

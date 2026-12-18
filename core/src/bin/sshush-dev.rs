@@ -8,6 +8,7 @@
 //! sshush-dev --dir /tmp/kw import ~/.ssh/test_key "test key"
 //! sshush-dev --dir /tmp/kw serve [--approve session|once|deny|ask]
 //! sshush-dev --dir /tmp/kw create-hardware "hw key" [--every-signature]
+//! sshush-dev --dir /tmp/kw set-policy KEY_ID '{"hosts": [...]}'   (signed, like the app)
 //! sshush-dev --dir /tmp/kw list
 //! sshush-dev --dir /tmp/kw piv-list
 //! sshush-dev --dir /tmp/kw add-piv NAME SERIAL SLOT [--pin PIN]   (or SSHUSH_PIN=…)
@@ -22,11 +23,33 @@ use std::sync::Arc;
 use sshush_core::agent::{Agent, AgentConfig};
 use sshush_core::server::Server;
 use sshush_core::softplatform::{ApproveMode, SoftPlatform};
-use sshush_core::store::Store;
+use sshush_core::store::{KeyInfo, Store};
+
+/// Have a just-added hardware key sign its settings, as the app does, so
+/// `serve` will use it (see `settings.rs`). A YubiKey may want a touch.
+fn approve_settings(dir: &std::path::Path, platform: Arc<SoftPlatform>, id: &str) -> Result<KeyInfo, String> {
+    set_policy(dir, platform, id, None)
+}
+
+/// Change a key's policy the way the app does: the key signs it. `None`
+/// keeps the current one (just approve it).
+fn set_policy(
+    dir: &std::path::Path,
+    platform: Arc<SoftPlatform>,
+    id: &str,
+    policy: Option<sshush_core::policy::KeyPolicy>,
+) -> Result<KeyInfo, String> {
+    let store = Store::open(dir, platform.device.public_key()).map_err(|e| e.to_string())?;
+    let meta = store.meta(id).map_err(|e| e.to_string())?;
+    let policy = policy.unwrap_or(meta.policy);
+    let agent = Agent::new(store, platform.device.public_key(), platform.clone(), AgentConfig::default());
+    let signed = agent.sign_settings(id, &meta.name, &policy)?;
+    agent.store().save_settings(id, signed).map_err(|e| e.to_string())
+}
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | create-hardware NAME [--every-signature] | list | piv-list | add-piv NAME SERIAL SLOT [--pin PIN] | serve [--approve session|once|deny|ask]>"
+        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | create-hardware NAME [--every-signature] | set-policy KEY_ID JSON | settings-approve DIGEST | settings-reject | list | piv-list | add-piv NAME SERIAL SLOT [--pin PIN] | serve [--approve session|once|deny|ask]>"
     );
     std::process::exit(2)
 }
@@ -82,9 +105,10 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("create-hardware") => {
             let name = args.get(1).cloned().unwrap_or_else(|| "hardware key".into());
-            let platform = SoftPlatform::new(device, ApproveMode::Deny).with_hardware_dir(hardware_dir);
+            let platform = Arc::new(SoftPlatform::new(device, ApproveMode::AllowForSession).with_hardware_dir(hardware_dir));
             let (point, hw) = platform.create_hardware_key(every_signature).expect("create hardware key");
-            match store.add_hardware(&name, "sshush-dev hardware key", "ecdsa-sha2-nistp256", &point, hw, None) {
+            let added = store.add_hardware(&name, "sshush-dev hardware key", "ecdsa-sha2-nistp256", &point, hw, None);
+            match added.map_err(|e| e.to_string()).and_then(|info| approve_settings(&dir, platform, &info.meta.id)) {
                 Ok(info) => println!("{}", serde_json::to_string_pretty(&info).unwrap()),
                 Err(e) => {
                     eprintln!("create failed: {e}");
@@ -132,12 +156,50 @@ fn main() {
                 }
                 let comment = format!("{} slot {}", card.label, info.slot);
                 let secret = if hw.sealed { pin.as_deref() } else { None };
-                store.add_hardware(name, &comment, algorithm, &info.public_key, hw, secret).map_err(|e| e.to_string())
+                let info = store.add_hardware(name, &comment, algorithm, &info.public_key, hw, secret).map_err(|e| e.to_string())?;
+                eprintln!("Touch the YubiKey if it blinks (approving the key's settings)…");
+                let platform = Arc::new(SoftPlatform::new(device, ApproveMode::AllowForSession).with_hardware_dir(hardware_dir));
+                approve_settings(&dir, platform, &info.meta.id)
             })();
             match result {
                 Ok(info) => println!("{}", serde_json::to_string_pretty(&info).unwrap()),
                 Err(e) => {
                     eprintln!("add-piv failed: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
+        Some("set-policy") => {
+            let (Some(id), Some(json)) = (args.get(1), args.get(2)) else { usage() };
+            let policy = serde_json::from_str(json).unwrap_or_else(|e| {
+                eprintln!("invalid policy: {e}");
+                std::process::exit(2)
+            });
+            let platform = Arc::new(SoftPlatform::new(device, ApproveMode::AllowForSession).with_hardware_dir(hardware_dir));
+            match set_policy(&dir, platform, id, Some(policy)) {
+                Ok(info) => println!("{}", serde_json::to_string_pretty(&info).unwrap()),
+                Err(e) => {
+                    eprintln!("set-policy failed: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
+        // What the app's Approve / Reject buttons do with the settings file
+        // (`DIR/settings.json`, as `serve` writes it).
+        Some(cmd @ ("settings-approve" | "settings-reject")) => {
+            let platform = Arc::new(SoftPlatform::new(device, ApproveMode::AllowForSession).with_hardware_dir(hardware_dir));
+            let config = AgentConfig { settings_dir: Some(dir.clone()), ..AgentConfig::default() };
+            let agent = Agent::new(store, platform.device.public_key(), platform.clone(), config);
+            let result = if cmd == "settings-approve" {
+                let Some(digest) = args.get(1) else { usage() };
+                agent.approve_settings_file(digest).map(|n| format!("approved changes to {n} key(s)"))
+            } else {
+                agent.reject_settings_file().map(|()| "rejected".to_string())
+            };
+            match result {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("{cmd} failed: {e}");
                     std::process::exit(1)
                 }
             }
@@ -158,7 +220,7 @@ fn main() {
                 store,
                 platform.device.public_key(),
                 platform.clone(),
-                AgentConfig::default(),
+                AgentConfig { settings_dir: Some(dir.clone()), ..AgentConfig::default() },
             ));
             let socket = dir.join("agent.sock");
             let _server = Server::start(agent, &socket).expect("start server");

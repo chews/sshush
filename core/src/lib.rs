@@ -16,6 +16,8 @@ pub mod procinfo;
 pub mod proto;
 pub mod repo;
 pub mod server;
+pub mod settings;
+pub mod settingsfile;
 pub mod sessionbind;
 pub mod softplatform;
 pub mod sshconfig;

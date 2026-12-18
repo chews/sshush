@@ -16,10 +16,12 @@ use crate::platform::{
     Approval, ApprovalRequest, CallerInfo, Destination, DeviceRequest, Event, Grant, Peer, Platform, SecretRequest,
     Who,
 };
-use crate::policy::{self, Decision, DestinationInput, PolicyInput};
+use crate::policy::{self, Decision, DestinationInput, KeyPolicy, PolicyInput};
+use crate::settings::{self, SettingsState, SignedSettings};
 use crate::procinfo;
 use crate::proto::{self, Request};
 use crate::sessionbind::{self, Binding};
+use crate::settingsfile;
 use crate::store::{KeyInfo, Store, StoreError};
 
 /// Per-connection state. ssh opens one agent connection per ssh process.
@@ -75,12 +77,43 @@ impl DeviceDecapsulator for SessionDecapsulator<'_> {
 pub struct AgentConfig {
     /// How long a signature waits for an unplugged YubiKey to be plugged in.
     pub device_wait: Duration,
+    /// Where the editable settings file goes (`~/.sshush`); `None` = no
+    /// settings file (tests).
+    pub settings_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { device_wait: Duration::from_secs(60) }
+        Self { device_wait: Duration::from_secs(60), settings_dir: None }
     }
+}
+
+/// Extension requests `sshush` (the CLI) sends over the agent socket.
+pub const SETTINGS_STATUS_EXTENSION: &str = "settings-status@sshu.sh";
+pub const SETTINGS_REVIEW_EXTENSION: &str = "settings-review@sshu.sh";
+
+/// What the CLI gets back: the settings file's state and the keys.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SettingsStatus {
+    pub file: String,
+    pub docs: String,
+    pub proposal: settingsfile::Proposal,
+    pub keys: Vec<KeySummary>,
+    /// `review`: whether the app was asked to show the review.
+    #[serde(default)]
+    pub review_shown: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct KeySummary {
+    pub id: String,
+    pub name: String,
+    pub fingerprint: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub public_key: String,
+    pub settings: SettingsState,
+    pub policy: KeyPolicy,
 }
 
 /// At most this many requests wait for a prompt at once (prompts are shown
@@ -262,6 +295,89 @@ impl Agent {
         &self.store
     }
 
+    fn settings_paths(&self) -> Option<settingsfile::Paths> {
+        self.config.settings_dir.as_deref().map(|dir| settingsfile::Paths::new(dir, self.store.dir()))
+    }
+
+    /// Bring the settings file up to date (after any change) and return
+    /// what's waiting in it for the user's approval.
+    pub fn settings_proposal(&self) -> Result<settingsfile::Proposal, String> {
+        let Some(paths) = self.settings_paths() else { return Ok(Default::default()) };
+        let keys = self.store.list().map_err(|e| e.to_string())?;
+        paths.sync(&keys).map_err(|e| format!("couldn't update {}: {e}", paths.file.display()))
+    }
+
+    /// The user approved the changes in the settings file they were shown
+    /// (`digest`): each key signs its new settings. Prompts like any use of
+    /// the keys, so never call it on the app's main thread.
+    pub fn approve_settings_file(&self, digest: &str) -> Result<usize, String> {
+        let proposal = self.settings_proposal()?;
+        if !proposal.errors.is_empty() {
+            return Err(proposal.errors.join("\n"));
+        }
+        if proposal.digest.as_deref() != Some(digest) {
+            return Err("The settings file changed while you were looking at it. Review it again.".into());
+        }
+        for change in &proposal.changes {
+            let signed = self.sign_settings(&change.id, &change.name, &change.policy)?;
+            self.store.save_settings(&change.id, signed).map_err(|e| e.to_string())?;
+        }
+        self.settings_proposal()?;
+        Ok(proposal.changes.len())
+    }
+
+    /// Throw away the changes waiting in the settings file.
+    pub fn reject_settings_file(&self) -> Result<(), String> {
+        let Some(paths) = self.settings_paths() else { return Ok(()) };
+        let keys = self.store.list().map_err(|e| e.to_string())?;
+        paths.reject(&keys).map_err(|e| format!("couldn't update {}: {e}", paths.file.display()))
+    }
+
+    fn settings_status(&self) -> Result<SettingsStatus, String> {
+        let proposal = self.settings_proposal()?;
+        let paths = self.settings_paths().ok_or("this agent has no settings file")?;
+        let keys = self.store.list().map_err(|e| e.to_string())?;
+        Ok(SettingsStatus {
+            file: paths.file.display().to_string(),
+            docs: paths.docs.display().to_string(),
+            proposal,
+            keys: keys
+                .iter()
+                .map(|k| KeySummary {
+                    id: k.meta.id.clone(),
+                    name: k.meta.name.clone(),
+                    fingerprint: k.meta.fingerprint.clone(),
+                    kind: settingsfile::kind(k),
+                    public_key: k.public_key.clone(),
+                    settings: k.settings,
+                    policy: k.meta.policy.clone(),
+                })
+                .collect(),
+            review_shown: false,
+        })
+    }
+
+    /// `sshush status` / `sshush review`. Not through a forwarded agent: a
+    /// remote machine has no business opening reviews on this Mac.
+    fn settings_extension(&self, conn: &mut Connection, review: bool) -> Vec<u8> {
+        if conn.bindings.iter().any(|b| b.forwarded) {
+            return proto::failure();
+        }
+        let mut status = match self.settings_status() {
+            Ok(s) => s,
+            Err(e) => {
+                debug(&format!("settings status failed: {e}"));
+                return proto::failure();
+            }
+        };
+        if review && status.proposal.errors.is_empty() && !status.proposal.changes.is_empty() {
+            let caller = self.caller(conn);
+            self.platform.notify(&Event::ReviewSettings { caller });
+            status.review_shown = true;
+        }
+        proto::success_with(&serde_json::to_vec(&status).expect("serialize"))
+    }
+
     /// This Mac's device recipient public key.
     pub fn device_public(&self) -> &DevicePublicKey {
         &self.device
@@ -410,6 +526,8 @@ impl Agent {
                     }
                 }
             }
+            Request::Extension { name, .. } if name == SETTINGS_STATUS_EXTENSION => self.settings_extension(conn, false),
+            Request::Extension { name, .. } if name == SETTINGS_REVIEW_EXTENSION => self.settings_extension(conn, true),
             Request::Extension { .. } | Request::Other(_) => proto::failure(),
             Request::Management(kind) => {
                 let caller = self.caller(conn);
@@ -484,6 +602,26 @@ impl Agent {
             return proto::failure();
         };
         let operation = classify::classify(data);
+        if matches!(&operation, Operation::Sshsig { namespace } if namespace == settings::NAMESPACE) {
+            debug("deny: settings namespace is SSHush's own");
+            self.platform.notify(&Event::Denied {
+                key_name: Some(key.meta.name.clone()),
+                reason: "that kind of signature is reserved for SSHush itself".into(),
+                caller,
+            });
+            return proto::failure();
+        }
+        // Only settings the key itself signed count (see `settings.rs`). A
+        // key whose file was edited outside SSHush keeps working on the
+        // settings it signed (`Store::list` reports those); one that never
+        // signed any is refused.
+        if key.settings == SettingsState::Unapproved {
+            let reason =
+                format!("its settings haven't been approved yet; approve them in SSHush (Keys → “{}”)", key.meta.name);
+            debug(&format!("deny: {reason}"));
+            self.platform.notify(&Event::Denied { key_name: Some(key.meta.name.clone()), reason, caller });
+            return proto::failure();
+        }
 
         // A login's session id must match a session ssh bound to a verified
         // host key on this connection; that's how we know the destination.
@@ -657,6 +795,32 @@ impl Agent {
             prompted,
         });
         proto::sign_response(&blob)
+    }
+
+    /// Have the key sign `name` and `policy` as its approved settings (see
+    /// `settings.rs`). Uses the key like any signature: Touch ID if the keys
+    /// are locked (the app holds one approval around this), PIN and touch
+    /// for a YubiKey. Doesn't save; [`Store::save_settings`] does.
+    pub fn sign_settings(&self, id: &str, name: &str, policy: &KeyPolicy) -> Result<SignedSettings, String> {
+        let key = self.store.list().map_err(|e| e.to_string())?.into_iter().find(|k| k.meta.id == id)
+            .ok_or_else(|| format!("no key with id {id}"))?;
+        let reason = format!("change the settings of your SSH key “{}”", key.meta.name);
+        match key.meta.backend() {
+            KeyBackend::Software => self
+                .with_key(id, &reason, |k| settings::sign(k, name, policy))
+                .map_err(|_| "couldn't unlock the key".to_string())?,
+            KeyBackend::Hardware(hw) => {
+                let public = PublicKey::from_openssh(&key.public_key).map_err(|e| e.to_string())?;
+                let data = settings::signed_data(&public, name, policy);
+                let request = DeviceRequest {
+                    operation: Operation::Sshsig { namespace: settings::NAMESPACE.into() },
+                    destination: None,
+                    caller: CallerInfo { app_name: Some("SSHush".into()), ..CallerInfo::default() },
+                };
+                let signature = self.sign_hardware(&key, hw, &data, 0, &reason, &request)?;
+                settings::from_device(&public, name, policy, signature)
+            }
+        }
     }
 
     /// Forward a signature to the key's device. The first use after the keys
@@ -1008,6 +1172,146 @@ mod tests {
         assert_eq!(unlocks(&platform), 2, "locking drops the session copy");
     }
 
+    fn namespaced_request(blob: &[u8], namespace: &str) -> Vec<u8> {
+        let mut data = Writer::new();
+        data.raw(b"SSHSIG").string(namespace.as_bytes()).string(b"").string(b"sha512").string(&[7u8; 64]);
+        let data = data.into_inner();
+        let mut w = Writer::new();
+        w.u8(13).string(blob).string(&data).u32(0);
+        w.into_inner()
+    }
+
+    #[test]
+    fn the_settings_file_proposes_and_only_what_was_shown_is_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path().join("store"), device.public_key()).unwrap();
+        let id = store.generate("k", "").unwrap().meta.id;
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
+        let config = AgentConfig { settings_dir: Some(dir.path().join("home")), ..AgentConfig::default() };
+        let agent = Agent::new(store, device.public_key(), platform.clone(), config);
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+
+        // The CLI's status request writes the file and its docs.
+        let mut w = Writer::new();
+        w.u8(27).string(SETTINGS_STATUS_EXTENSION.as_bytes());
+        let reply = agent.handle(&mut conn, &w.into_inner());
+        assert_eq!(reply[0], proto::SSH_AGENT_SUCCESS);
+        let status: SettingsStatus = serde_json::from_slice(crate::wire::Reader::new(&reply[1..]).string().unwrap()).unwrap();
+        assert!(status.proposal.is_empty() && status.keys.len() == 1);
+        let file = dir.path().join("home/settings.json");
+        assert!(dir.path().join("home/SETTINGS.md").exists());
+
+        // An agent edits the file: a proposal, not in effect.
+        let edit = |forwarded: bool| {
+            let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            raw["keys"][0]["policy"]["allow_forwarded"] = forwarded.into();
+            std::fs::write(&file, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        };
+        edit(true);
+        let shown = agent.settings_proposal().unwrap();
+        assert_eq!(shown.changes.len(), 1);
+        assert!(!agent.store().meta(&id).unwrap().policy.allow_forwarded);
+
+        // Edited again after the user looked: approving what they saw fails.
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        raw["keys"][0]["name"] = "sneaky".into();
+        std::fs::write(&file, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        assert!(agent.approve_settings_file(shown.digest.as_deref().unwrap()).unwrap_err().contains("changed while"));
+
+        // Rejecting puts the file back; a fresh proposal is approved and signed.
+        agent.reject_settings_file().unwrap();
+        assert!(agent.settings_proposal().unwrap().is_empty());
+        edit(true);
+        let shown = agent.settings_proposal().unwrap();
+        assert_eq!(agent.approve_settings_file(shown.digest.as_deref().unwrap()).unwrap(), 1);
+        let info = &agent.store().list().unwrap()[0];
+        assert!(info.meta.policy.allow_forwarded && info.settings == SettingsState::Approved);
+        assert!(agent.settings_proposal().unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_changed_outside_sshush_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let id = store.generate("k", "").unwrap().meta.id;
+        let blob = store.public_key(&id).unwrap().key_data().encode_vec().unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14, "new keys start approved");
+
+        // Something edits the file directly: loosen the rules.
+        let path = dir.path().join("keys").join(format!("{id}.json"));
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["policy"]["allow_forwarded"] = true.into();
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let info = &agent.store().list().unwrap()[0];
+        assert_eq!(info.settings, SettingsState::Changed);
+        assert!(!info.meta.policy.allow_forwarded, "the approved copy is what counts");
+        assert!(info.outside_edit.as_ref().unwrap().policy.allow_forwarded, "the edit is only shown");
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14, "still works, on its approved settings");
+
+        // Restoring puts the approved copy back in the file.
+        agent.store().restore_settings(&id).unwrap();
+        assert!(!agent.store().meta(&id).unwrap().policy.allow_forwarded);
+        assert_eq!(agent.store().list().unwrap()[0].settings, SettingsState::Approved);
+
+        // Or approve a change: the key signs it.
+        let mut policy = agent.store().meta(&id).unwrap().policy;
+        policy.allow_forwarded = true;
+        let signed = agent.sign_settings(&id, "renamed", &policy).unwrap();
+        let info = agent.store().save_settings(&id, signed).unwrap();
+        assert_eq!((info.meta.name.as_str(), info.settings), ("renamed", SettingsState::Approved));
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+
+        // Breaking the signature too: never approved; restore refuses.
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["signed"]["policy"]["allow_forwarded"] = false.into();
+        raw["policy"]["allow_forwarded"] = false.into();
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(agent.store().list().unwrap()[0].settings, SettingsState::Unapproved);
+        assert!(agent.store().restore_settings(&id).is_err());
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 5);
+    }
+
+    #[test]
+    fn nobody_else_gets_a_settings_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let id = store.generate("k", "").unwrap().meta.id;
+        let blob = store.public_key(&id).unwrap().key_data().encode_vec().unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        assert_eq!(agent.handle(&mut conn, &namespaced_request(&blob, settings::NAMESPACE))[0], 5);
+        assert_eq!(approvals(&platform), 0, "refused without asking");
+    }
+
+    #[test]
+    fn a_new_hardware_key_is_refused_until_it_signs_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
+        let (point, hw) = platform.create_hardware_key(false).unwrap();
+        let id = store.add_hardware("hw", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap().meta.id;
+        let blob = store.public_key(&id).unwrap().key_data().encode_vec().unwrap();
+        let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+        assert_eq!(agent.store().list().unwrap()[0].settings, SettingsState::Unapproved);
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 5);
+
+        // The device signs them (through the platform, like any signature).
+        let policy = KeyPolicy::default();
+        let signed = agent.sign_settings(&id, "hw", &policy).unwrap();
+        assert_eq!(agent.store().save_settings(&id, signed).unwrap().settings, SettingsState::Approved);
+        assert!(count(&platform, "hw-sign: hw") >= 1);
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], 14);
+    }
+
     /// An agent with one hardware key on the stand-in device.
     fn hardware_agent(mode: ApproveMode, per_signature: bool) -> (Agent, Arc<SoftPlatform>, Vec<u8>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1015,10 +1319,23 @@ mod tests {
         let store = Store::open(dir.path(), device.public_key()).unwrap();
         let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), mode));
         let (point, hw) = platform.create_hardware_key(per_signature).unwrap();
+        let handle = hw.handle.clone();
         let info = store.add_hardware("hw", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap();
+        approve(&store, &platform, &info.meta.id, &handle);
         let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
         let agent = Agent::new(store, device.public_key(), platform.clone(), AgentConfig::default());
         (agent, platform, blob, dir)
+    }
+
+    /// Approve a stand-in hardware key's settings during setup, without
+    /// prompts (as if the user had approved them in the app).
+    fn approve(store: &Store, platform: &SoftPlatform, id: &str, handle: &str) {
+        let meta = store.meta(id).unwrap();
+        let public = store.public_key(id).unwrap();
+        let data = settings::signed_data(&public, &meta.name, &meta.policy);
+        let raw = platform.sign_with_handle(handle, &data).unwrap();
+        let sig = hardware::signature_from_device(&public, &raw).unwrap();
+        store.save_settings(id, settings::from_device(&public, &meta.name, &meta.policy, sig).unwrap()).unwrap();
     }
 
     fn count(p: &SoftPlatform, prefix: &str) -> usize {
@@ -1064,6 +1381,7 @@ mod tests {
         hw.interaction.per_signature = vec![Factor::Touch];
         *platform.pin.lock().unwrap() = Some("123456".into());
         let info = store.add_hardware("yk", "", "ecdsa-sha2-nistp256", &point, hw.clone(), Some("123456")).unwrap();
+        approve(&store, &platform, &info.meta.id, &hw.handle);
         assert_eq!(info.meta.hardware.as_ref().unwrap().handle, hw.handle, "the handle stays readable");
         let id = info.meta.id.clone();
         let blob = store.public_key(&id).unwrap().key_data().encode_vec().unwrap();
@@ -1112,7 +1430,9 @@ mod tests {
         hw.sealed = false;
         hw.interaction.per_unlock = vec![Factor::Pin];
         *platform.pin.lock().unwrap() = Some("123456".into());
+        let handle = hw.handle.clone();
         let info = store.add_hardware("yk", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap();
+        approve(&store, &platform, &info.meta.id, &handle);
         let id = info.meta.id.clone();
         assert!(!dir.path().join("keys").join(format!("{id}.age")).exists(), "no PIN on disk");
         let blob = store.public_key(&id).unwrap().key_data().encode_vec().unwrap();
@@ -1172,11 +1492,13 @@ mod tests {
         let platform = Arc::new(SoftPlatform::new(SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(), ApproveMode::AllowForSession));
         let (point, mut hw) = platform.create_hardware_key(false).unwrap();
         hw.kind = HardwareKind::SoftwareTestToken;
+        let handle = hw.handle.clone();
         let info = store.add_hardware("yk", "", "ecdsa-sha2-nistp256", &point, hw, None).unwrap();
+        approve(&store, &platform, &info.meta.id, &handle);
         store.generate("soft", "").unwrap();
         let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
         platform.hardware_present.store(false, std::sync::atomic::Ordering::Relaxed);
-        let agent = Arc::new(Agent::new(store, device.public_key(), platform.clone(), AgentConfig { device_wait: wait }));
+        let agent = Arc::new(Agent::new(store, device.public_key(), platform.clone(), AgentConfig { device_wait: wait, ..AgentConfig::default() }));
         (agent, platform, blob, dir)
     }
 

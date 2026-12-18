@@ -5,6 +5,10 @@
 // No Touch ID available → the system password dialog.
 // Either way the window shows exactly who is asking: the command, folder,
 // app, AI agent, and the whole process chain with code signers.
+//
+// The website shows an HTML copy of this panel
+// (website/src/components/ApprovalPanel.astro). When you change its wording,
+// controls or layout, update that too.
 
 import AppKit
 import LocalAuthentication
@@ -918,7 +922,7 @@ func processIcon(_ p: ProcessEntry) -> NSImage {
 struct BranchChip: View {
     let branch: String
     var body: some View {
-        Pill(icon: nil, tint: .gray, help: "Branch \(branch)") {
+        Pill(icon: "arrow.triangle.branch", tint: .gray, help: "Branch \(branch)") {
             Text(branch).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
         }
     }

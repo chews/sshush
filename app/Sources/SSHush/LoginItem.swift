@@ -36,12 +36,12 @@ struct LoginItemSection: View {
 
     private func set(_ on: Bool) {
         error = nil
-        do {
+        // A settings change like any other: behind Touch ID.
+        AppModel.shared.changeSettings("Couldn't change “Open SSHush at login”", { _ in
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-        } catch {
-            self.error = error.localizedDescription
+        }) {
+            status = SMAppService.mainApp.status
         }
-        status = SMAppService.mainApp.status
     }
 
     static var inApplications: Bool {

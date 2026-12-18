@@ -262,6 +262,11 @@ pub enum Event {
     },
     /// The list of remembered approvals changed (granted, revoked, expired).
     ApprovalsChanged,
+    /// Something (usually an AI agent, via `sshush review`) asks the user to
+    /// review the changes waiting in the settings file. The app shows them.
+    ReviewSettings {
+        caller: CallerInfo,
+    },
 }
 
 pub trait Platform: DeviceDecapsulator + Send + Sync {

@@ -5,8 +5,9 @@
 set -eu
 ROOT=${0:A:h:h}
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
-(cd "$ROOT/core" && cargo build -q --bin sshush-dev)
+(cd "$ROOT/core" && cargo build -q --bin sshush-dev --bin sshush)
 BIN="$ROOT/core/target/debug/sshush-dev"
+CLI="$ROOT/core/target/debug/sshush"
 
 T=$(mktemp -d /tmp/kwtest.XXXXXX)
 cleanup() { [[ -n "${AGENT_PID:-}" ]] && kill $AGENT_PID 2>/dev/null; [[ -n "${SSHD_PID:-}" ]] && kill $SSHD_PID 2>/dev/null; rm -rf "$T"; }
@@ -58,6 +59,8 @@ UsePAM no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
+# The checks fail logins on purpose; don't let sshd start refusing us for it.
+PerSourcePenalties no
 CFG
 /usr/sbin/sshd -f "$T/sshd_config" -D -e 2> "$T/sshd.log" &
 SSHD_PID=$!
@@ -68,29 +71,49 @@ grep -q '"event":"signed".*"kind":"auth"' "$T/agent.err" "$T/agent.out" 2>/dev/n
 
 # Restrict the key to the test server's host key: login still works.
 HOST_FP=$(ssh-keygen -lf "$T/host_key.pub" | awk '{print $2}')
-python3 - "$T/kw/keys/$KEY_ID.json" "$HOST_FP" <<'PY'
-import json, sys
-p, fp = sys.argv[1], sys.argv[2]
-m = json.load(open(p)); m["policy"]["hosts"] = [{"name": "test-sshd", "host_key_fingerprint": fp}]
-json.dump(m, open(p, "w"))
-PY
+# Settings change the way the app makes them: signed by the key.
+set_hosts() { "$BIN" --dir "$T/kw" set-policy "$KEY_ID" "{\"hosts\": $1}" > /dev/null; }
+set_hosts "[{\"name\": \"test-sshd\", \"host_key_fingerprint\": \"$HOST_FP\"}]"
 ssh "${SSHOPTS[@]}" "$USER@127.0.0.1" true && pass "key restricted to this server: login allowed (session-bind verified)" || fail "restricted login failed"
 
-# Restrict it to some other server: login is denied.
-python3 - "$T/kw/keys/$KEY_ID.json" <<'PY'
-import json, sys
-p = sys.argv[1]
-m = json.load(open(p)); m["policy"]["hosts"] = [{"name": "elsewhere", "host_key_fingerprint": "SHA256:not-this-server"}]
-json.dump(m, open(p, "w"))
-PY
+# Restrict it to some other server (signed again): login is denied.
+set_hosts '[{"name": "elsewhere", "host_key_fingerprint": "SHA256:not-this-server"}]'
 ssh "${SSHOPTS[@]}" "$USER@127.0.0.1" true 2>/dev/null && fail "login to an unassigned server succeeded" || pass "key restricted to another server: login denied"
 rm -f "$T/msg.sig"; ssh-keygen -Y sign -n git -f "$PUB" "$T/msg" </dev/null 2>/dev/null && pass "git signing still allowed for the restricted key" || fail "git signing blocked"
 
-# Deny mode: nothing gets signed.
+# Editing the key's own file directly (not signed by the key) to lift the
+# restriction: ignored, the approved settings still apply.
 python3 - "$T/kw/keys/$KEY_ID.json" <<'PY'
 import json, sys
 p = sys.argv[1]; m = json.load(open(p)); m["policy"]["hosts"] = []; json.dump(m, open(p, "w"))
 PY
+ssh "${SSHOPTS[@]}" "$USER@127.0.0.1" true 2>/dev/null && fail "a direct edit to the key file took effect" || pass "key file edited directly: ignored, still restricted"
+"$BIN" --dir "$T/kw" set-policy "$KEY_ID" '{"hosts": [{"name": "elsewhere", "host_key_fingerprint": "SHA256:not-this-server"}]}' > /dev/null
+
+# Proposing the same through the settings file (as an AI agent would): not in
+# effect until approved; then it is.
+export SSHUSH_SOCKET="$SSH_AUTH_SOCK"
+"$CLI" status > /dev/null || fail "sshush status failed"
+python3 - "$T/kw/settings.json" <<'PY'
+import json, sys
+p = sys.argv[1]; f = json.load(open(p)); f["keys"][0]["policy"]["hosts"] = []; json.dump(f, open(p, "w"), indent=2)
+PY
+"$CLI" status | grep -q "Now usable with any server" && pass "sshush status shows the proposed change" || fail "proposal not shown"
+ssh "${SSHOPTS[@]}" "$USER@127.0.0.1" true 2>/dev/null && fail "a proposal took effect before approval" || pass "proposal not in effect before approval"
+DIGEST=$("$CLI" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["proposal"]["digest"])')
+"$CLI" review --wait --timeout 20 > "$T/review.out" &
+REVIEW_PID=$!
+sleep 1.5
+"$BIN" --dir "$T/kw" settings-approve "$DIGEST" > /dev/null
+wait $REVIEW_PID && grep -q Approved "$T/review.out" && pass "sshush review --wait reports the approval" || fail "review --wait didn't report approval"
+ssh "${SSHOPTS[@]}" "$USER@127.0.0.1" true && pass "approved proposal in effect: login allowed" || fail "approved proposal not applied"
+sed -i '' 's/"allow_git_signing"/"allow_git_signin"/' "$T/kw/settings.json"
+rc=0; "$CLI" review > /dev/null || rc=$?
+[[ $rc == 2 ]] && pass "a typo in the settings file is reported (exit 2)" || fail "typo not reported"
+sed -i '' 's/"allow_git_signin"/"allow_git_signing"/' "$T/kw/settings.json"
+
+# Deny mode: nothing gets signed.
+set_hosts '[]'
 stop_agent; start_agent deny
 rm -f "$T/msg.sig"; ssh-keygen -Y sign -n git -f "$PUB" "$T/msg" </dev/null 2>/dev/null && fail "signed although the user denied" || pass "user denies: no signature"
 ssh "${SSHOPTS[@]}" "$USER@127.0.0.1" true 2>/dev/null && fail "login although the user denied" || pass "user denies: no login"

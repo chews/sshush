@@ -41,8 +41,8 @@ sdk=$(xcrun --show-sdk-version 2>/dev/null || echo 0)
 (( ${sdk%%.*} >= 26 )) || fail "The macOS SDK is $sdk; SSHush needs the macOS 26 SDK. Update Xcode or the Command Line Tools (softwareupdate --list)."
 command -v cargo >/dev/null || fail "Rust not found. Install it from https://rustup.rs (or: brew install rustup && rustup-init)."
 
-echo "==> Rust core"
-(cd core && cargo build --release --lib -q)
+echo "==> Rust core and CLI"
+(cd core && cargo build --release --lib --bin sshush -q)
 
 echo "==> Swift app ($config)"
 log=$(mktemp)
@@ -58,15 +58,20 @@ bin="app/.build/$config/SSHush"
 echo "==> Bundle"
 APP="$ROOT/build/SSHush.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 cp app/Resources/Info.plist "$APP/Contents/Info.plist"
+cp app/Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp "$bin" "$APP/Contents/MacOS/SSHush"
+# The `sshush` command line (the app links ~/.sshush/bin/sshush to it).
+cp core/target/release/sshush "$APP/Contents/Helpers/sshush"
 
 if [[ "$identity" == "-" ]]; then
   echo "==> Sign (ad-hoc)"
+  codesign --force --options runtime --timestamp=none --sign - "$APP/Contents/Helpers/sshush"
   codesign --force --options runtime --timestamp=none --sign - "$APP"
 else
   echo "==> Sign ($identity)"
+  codesign --force --options runtime --timestamp=none --sign "$identity" "$APP/Contents/Helpers/sshush"
   codesign --force --options runtime --timestamp=none --sign "$identity" "$APP"
 fi
 codesign --verify --strict "$APP"

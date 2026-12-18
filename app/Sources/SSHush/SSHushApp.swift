@@ -31,7 +31,7 @@ struct SSHushApp: App {
         MenuBarExtra {
             MenuContent(model: model)
         } label: {
-            Image(systemName: model.startupError != nil ? "exclamationmark.triangle"
+            Image(systemName: model.startupError != nil || !model.keysNeedingReview.isEmpty || model.proposal.hasChanges ? "exclamationmark.triangle"
                   : model.isUnlocked ? "key.horizontal.fill" : "key.horizontal")
         }
 
@@ -70,6 +70,17 @@ struct MenuContent: View {
         } else if model.keys.isEmpty {
             Text("No keys yet")
         } else {
+            if model.proposal.hasChanges {
+                Button("⚠︎ Settings changes waiting for your approval…") { model.reviewProposal() }
+                Divider()
+            }
+            if !model.keysNeedingReview.isEmpty {
+                let n = model.keysNeedingReview.count
+                Button("⚠︎ \(n == 1 ? "1 key needs" : "\(n) keys need") its settings reviewed…") {
+                    showMainWindow(openWindow, pane: .keys)
+                }
+                Divider()
+            }
             Text(model.isUnlocked ? "Keys unlocked until you lock the screen" : "Keys locked")
             sessions
             Button("Lock All Keys") { model.lockAll() }
@@ -161,12 +172,18 @@ struct MainWindow: View {
                 ContentUnavailableView("SSHush isn't running", systemImage: "exclamationmark.triangle",
                                        description: Text(error))
             } else {
-                switch model.pane {
-                case .sessions: SessionsPane(model: model)
-                case .keys: KeysPane(model: model, selection: $selectedKey)
-                case .setup: SetupPane(model: model)
+                VStack(spacing: 0) {
+                    ProposalBanner(model: model)
+                    switch model.pane {
+                    case .sessions: SessionsPane(model: model)
+                    case .keys: KeysPane(model: model, selection: $selectedKey)
+                    case .setup: SetupPane(model: model)
+                    }
                 }
             }
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { SettingsLockBadge(model: model) }
         }
         .onAppear { model.refresh() }
 
@@ -185,7 +202,14 @@ struct KeysPane: View {
             VStack(spacing: 0) {
                 List(model.keys, selection: $selection) { key in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(key.name).font(.headline)
+                        HStack(spacing: 4) {
+                            Text(key.name).font(.headline)
+                            if key.needsReview {
+                                Image(systemName: key.settings == "changed" ? "exclamationmark.shield.fill" : "checkmark.shield")
+                                    .foregroundStyle(key.settings == "changed" ? .red : .orange)
+                                    .help(key.settings == "changed" ? "Settings changed outside SSHush" : "Settings need your approval")
+                            }
+                        }
                         Text(key.policy.hosts.isEmpty ? "Any server" : hostSummary(key.policy.hosts))
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -208,6 +232,13 @@ struct KeysPane: View {
                     .fixedSize()
                     .help("Create a key, import one, or use one on a YubiKey")
                     Spacer()
+                    let unapproved = model.keys.filter { $0.settings == "unapproved" }
+                    if unapproved.count > 1 {
+                        Button("Approve All") {
+                            model.approveSettings(unapproved.map(\.id), reason: "approve the settings of \(unapproved.count) keys")
+                        }
+                        .help("Have each key sign its current settings")
+                    }
                     Button { moving = true } label: { Image(systemName: "square.and.arrow.up") }
                         .help("Move to Another Mac…")
                         .disabled(model.keys.isEmpty)
@@ -315,6 +346,9 @@ struct KeyDetail: View {
 
     var body: some View {
         Form {
+            if key.needsReview {
+                SettingsReviewSection(model: model, key: key)
+            }
             Section {
                 TextField("Name", text: $name)
                     .onSubmit { if name != key.name { model.rename(key, to: name) } }

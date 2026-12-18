@@ -84,6 +84,13 @@ pub fn success() -> Vec<u8> {
     vec![SSH_AGENT_SUCCESS]
 }
 
+/// `SSH_AGENT_SUCCESS` carrying an extension's reply.
+pub fn success_with(data: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(SSH_AGENT_SUCCESS).string(data);
+    w.into_inner()
+}
+
 pub fn identities_answer(keys: &[(Vec<u8>, String)]) -> Vec<u8> {
     let mut w = Writer::new();
     w.u8(SSH_AGENT_IDENTITIES_ANSWER).u32(keys.len() as u32);

@@ -8,7 +8,7 @@
 //!   `decapsulate` may block (they show UI); the core holds no locks then.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -258,9 +258,13 @@ pub struct SshushAgent {
 }
 
 impl SshushAgent {
-    /// Regenerate ~/.sshush/ssh_config from the current keys. Called after
-    /// every change, so editing servers in the app takes effect immediately.
+    /// Regenerate ~/.sshush/ssh_config from the current keys, and bring
+    /// ~/.sshush/settings.json up to date. Called after every change, so
+    /// editing servers in the app takes effect immediately.
     fn sync_ssh_config(&self) {
+        if let Err(e) = self.agent.settings_proposal() {
+            eprintln!("sshush: {e}");
+        }
         match self.agent.store().list() {
             Ok(keys) => {
                 if let Err(e) = sshconfig::sync_managed(&self.ssh, &keys) {
@@ -331,7 +335,7 @@ pub unsafe extern "C" fn sshush_agent_start(
         store,
         device,
         Arc::new(FfiPlatform(platform)),
-        AgentConfig::default(),
+        AgentConfig { settings_dir: Path::new(sock).parent().map(Path::to_path_buf), ..AgentConfig::default() },
     ));
     match Server::start(agent.clone(), sock) {
         Ok(server) => {
@@ -796,10 +800,109 @@ pub unsafe extern "C" fn sshush_agent_update_key(
             Err(e) => return err(format!("invalid policy: {e}")),
         }
     }
-    match a.agent.store().save_meta(&meta) {
-        Ok(()) => {
+    // Saved only once the key has signed the new settings (settings.rs).
+    let signed = match a.agent.sign_settings(id, &meta.name, &meta.policy) {
+        Ok(s) => s,
+        Err(e) => return err(e),
+    };
+    match a.agent.store().save_settings(id, signed) {
+        Ok(info) => {
             a.sync_ssh_config();
-            ok(meta)
+            ok(info.meta)
+        }
+        Err(e) => err(e),
+    }
+}
+
+/// Approve the settings of a key that has none approved yet (new hardware
+/// keys, keys brought from another Mac, keys from before signed settings):
+/// the key signs them. Not for a key whose file was edited outside SSHush:
+/// changes are proposed through the settings file. `{"ok": KeyInfo}`
+///
+/// # Safety
+/// `agent` must be a live handle; `key_id` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_approve_settings(agent: *const SshushAgent, key_id: *const c_char) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(id) = (unsafe { str_arg(key_id) }) else { return err("key id is required") };
+    let meta = match a.agent.store().meta(id) {
+        Ok(m) => m,
+        Err(e) => return err(e),
+    };
+    let approved = meta.signed.as_ref().is_some_and(|s| {
+        a.agent.store().public_key(id).is_ok_and(|pk| crate::settings::verify(&pk, s))
+    });
+    if approved {
+        return err("this key's settings are already approved; propose changes in SSHush or in ~/.sshush/settings.json");
+    }
+    match a.agent.sign_settings(id, &meta.name, &meta.policy).and_then(|s| a.agent.store().save_settings(id, s).map_err(|e| e.to_string())) {
+        Ok(info) => {
+            a.sync_ssh_config();
+            ok(info)
+        }
+        Err(e) => err(e),
+    }
+}
+
+/// What's waiting in ~/.sshush/settings.json (brings the file up to date
+/// first). `{"ok": Proposal}`
+///
+/// # Safety
+/// `agent` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_settings_proposal(agent: *const SshushAgent) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    match a.agent.settings_proposal() {
+        Ok(p) => ok(p),
+        Err(e) => err(e),
+    }
+}
+
+/// Approve the changes in the settings file the user was shown (`digest`
+/// from the proposal): each key signs its new settings. May prompt; never
+/// call it on the main thread. `{"ok": number of keys changed}`
+///
+/// # Safety
+/// `agent` must be a live handle; `digest` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_approve_settings_file(agent: *const SshushAgent, digest: *const c_char) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(digest) = (unsafe { str_arg(digest) }) else { return err("digest is required") };
+    match a.agent.approve_settings_file(digest) {
+        Ok(n) => {
+            a.sync_ssh_config();
+            ok(n)
+        }
+        Err(e) => err(e),
+    }
+}
+
+/// Throw away the changes waiting in the settings file. `{"ok": true}`
+///
+/// # Safety
+/// `agent` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_reject_settings_file(agent: *const SshushAgent) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    match a.agent.reject_settings_file() {
+        Ok(()) => ok(true),
+        Err(e) => err(e),
+    }
+}
+
+/// Undo an outside change: go back to the key's last approved settings.
+/// `{"ok": KeyInfo}`
+///
+/// # Safety
+/// `agent` must be a live handle; `key_id` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_restore_settings(agent: *const SshushAgent, key_id: *const c_char) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(id) = (unsafe { str_arg(key_id) }) else { return err("key id is required") };
+    match a.agent.store().restore_settings(id) {
+        Ok(info) => {
+            a.sync_ssh_config();
+            ok(info)
         }
         Err(e) => err(e),
     }

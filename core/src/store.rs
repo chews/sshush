@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 use crate::hardware::{self, Factor, HardwareKey, HardwareKind, KeyBackend};
 use crate::hybrid::{self, DeviceIdentity, DevicePublicKey};
 use crate::policy::KeyPolicy;
+use crate::settings::{self, SettingsState, SignedSettings};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -51,6 +52,8 @@ pub enum StoreError {
     NotExportable(&'static str),
     #[error("{0}")]
     Hardware(#[from] hardware::EncodeError),
+    #[error("no approved settings for this key, or their signature doesn't verify")]
+    SettingsSignature,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +73,11 @@ pub struct KeyMeta {
     /// Set for hardware-resident keys; `None` = a software key in `<id>.age`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareKey>,
+    /// The last name and policy the user approved, signed by this key (see
+    /// [`crate::settings`]). `name` and `policy` above only count when they
+    /// match it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<SignedSettings>,
 }
 
 impl KeyMeta {
@@ -115,6 +123,20 @@ pub struct KeyInfo {
     pub public_key_path: String,
     pub usage: Usage,
     pub exportable: bool,
+    /// Whether the settings in the key's file are the ones the key signed.
+    /// `meta.name` and `meta.policy` are always the approved ones when there
+    /// are approved ones (`Approved`, `Changed`).
+    pub settings: SettingsState,
+    /// `Changed`: what the key's file says instead. Ignored; shown so the
+    /// user can see it and put the file back (`restore_settings`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_edit: Option<OutsideEdit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutsideEdit {
+    pub name: String,
+    pub policy: KeyPolicy,
 }
 
 pub struct Store {
@@ -145,7 +167,7 @@ fn has_separate_secret(hw: &HardwareKey) -> bool {
     hw.kind != HardwareKind::SecureEnclave && !hw.handle.is_empty()
 }
 
-fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension(format!("tmp-{}", new_id()));
     {
@@ -172,6 +194,10 @@ impl Store {
         Ok(Self { dir, device, usage_lock: Default::default() })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn keys_dir(&self) -> PathBuf {
         self.dir.join("keys")
     }
@@ -191,7 +217,24 @@ impl Store {
             let pub_path = self.path(&meta.id, "pub");
             let public_key = fs::read_to_string(&pub_path)?.trim().to_string();
             let usage = self.usage(&meta.id);
+            let mut meta = meta;
+            let settings = match PublicKey::from_openssh(&public_key) {
+                Ok(pk) => settings::state(&pk, &meta.name, &meta.policy, meta.signed.as_ref()),
+                Err(_) => SettingsState::Unapproved,
+            };
+            // Edited outside SSHush: everything uses the approved copy; the
+            // edit is only shown, so the user can see what was ignored.
+            let mut outside_edit = None;
+            if settings == SettingsState::Changed
+                && let Some(signed) = meta.signed.clone()
+            {
+                let name = std::mem::replace(&mut meta.name, signed.name);
+                let policy = std::mem::replace(&mut meta.policy, signed.policy);
+                outside_edit = Some(OutsideEdit { name, policy });
+            }
             out.push(KeyInfo {
+                settings,
+                outside_edit,
                 exportable: meta.exportable(),
                 meta,
                 public_key,
@@ -295,6 +338,9 @@ impl Store {
             policy: KeyPolicy::default(),
             exports: vec![],
             hardware: Some(hardware),
+            // A hardware key signs its settings through the platform: the app
+            // has it do that right after (`Agent::sign_settings`).
+            signed: None,
         };
         write_atomic(&self.path(&id, "pub"), format!("{}\n", public.to_openssh()?).as_bytes(), 0o644)?;
         self.save_meta(&meta)?;
@@ -316,12 +362,42 @@ impl Store {
     /// The name of the stored key with this public key, if any. Lets
     /// callers refuse a duplicate before doing anything costly (like
     /// spending a YubiKey PIN try).
-    /// Replace a key's policy (servers and rules).
+    /// Replace a key's policy without signing it, e.g. a YubiKey key brought
+    /// from another Mac: it stays unapproved until the user approves it.
     pub fn set_policy(&self, id: &str, policy: KeyPolicy) -> Result<KeyInfo, StoreError> {
         let mut meta = self.meta(id)?;
         meta.policy = policy;
         self.save_meta(&meta)?;
         self.info(id)
+    }
+
+    /// Save a new name and policy along with the key's signature over them.
+    pub fn save_settings(&self, id: &str, signed: SignedSettings) -> Result<KeyInfo, StoreError> {
+        let public = self.public_key(id)?;
+        if !settings::verify(&public, &signed) {
+            return Err(StoreError::SettingsSignature);
+        }
+        let mut meta = self.meta(id)?;
+        meta.name = signed.name.clone();
+        meta.policy = signed.policy.clone();
+        meta.signed = Some(signed);
+        self.save_meta(&meta)?;
+        self.info(id)
+    }
+
+    /// Sign and save settings with a software key in hand (import).
+    pub fn save_settings_with(&self, id: &str, key: &PrivateKey, name: &str, policy: &KeyPolicy) -> Result<KeyInfo, StoreError> {
+        let signed = settings::sign(key, name, policy).map_err(StoreError::Encrypt)?;
+        self.save_settings(id, signed)
+    }
+
+    /// Go back to the last approved settings after an outside edit.
+    pub fn restore_settings(&self, id: &str) -> Result<KeyInfo, StoreError> {
+        let meta = self.meta(id)?;
+        match meta.signed {
+            Some(signed) => self.save_settings(id, signed),
+            None => Err(StoreError::SettingsSignature),
+        }
     }
 
     pub fn existing_name(&self, public: &PublicKey) -> Result<Option<String>, StoreError> {
@@ -336,6 +412,7 @@ impl Store {
     fn add(&self, key: PrivateKey, name: &str, imported_from: Option<String>) -> Result<KeyInfo, StoreError> {
         let (id, name, fingerprint) = self.new_entry(key.public_key(), name)?;
 
+        let signed = settings::sign(&key, &name, &KeyPolicy::default()).map_err(StoreError::Encrypt)?;
         let plaintext = key.to_openssh(LineEnding::LF)?;
         let encrypted =
             hybrid::encrypt_to_device(&self.device, plaintext.as_bytes()).map_err(StoreError::Encrypt)?;
@@ -352,6 +429,7 @@ impl Store {
             policy: KeyPolicy::default(),
             exports: vec![],
             hardware: None,
+            signed: Some(signed),
         };
         write_atomic(&self.path(&id, "age"), &encrypted, 0o600)?;
         write_atomic(&self.path(&id, "pub"), format!("{}\n", key.public_key().to_openssh()?).as_bytes(), 0o644)?;

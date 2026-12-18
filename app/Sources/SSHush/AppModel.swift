@@ -161,6 +161,9 @@ final class AppModel: ObservableObject {
                 platform: bridge)
             deviceRecipient = CoreAgent.recipient(for: device.publicKey)
             startupError = nil
+            linkCLI()
+            watchSettingsFile()
+            SettingsNotice.setUp()
             refresh()
         } catch {
             startupError = error.localizedDescription
@@ -247,27 +250,230 @@ final class AppModel: ObservableObject {
             expiryTimer = nil
         }
         isUnlocked = bridge.isUnlocked
-        sshSetup = try? agent.sshSetupStatus()
-        gitSigning = GitSigning.state(keys: keys)
+        // Reading ~/.ssh/config and running `git config` (several processes)
+        // is too slow for the main thread: every tab switch refreshes, and the
+        // tab has to switch at once. Fill these in when they're ready; drop
+        // results a newer refresh has overtaken.
+        configGeneration += 1
+        let generation = configGeneration
+        let keys = self.keys
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ssh = try? agent.sshSetupStatus()
+            let git = GitSigning.state(keys: keys)
+            let proposal = (try? agent.settingsProposal()) ?? SettingsProposal()
+            DispatchQueue.main.async {
+                guard generation == self.configGeneration else { return }
+                self.sshSetup = ssh
+                self.gitSigning = git
+                self.updateProposal(proposal)
+            }
+        }
+    }
+
+    private var configGeneration = 0
+
+    // MARK: Settings lock
+
+    /// Settings changes take Touch ID; one approval covers changes for this
+    /// long, or until the keys lock.
+    static let settingsUnlockWindow: TimeInterval = 5 * 60
+    @Published private(set) var settingsUnlockedUntil: Date?
+
+    var settingsUnlocked: Bool { settingsUnlockedUntil.map { $0 > Date() } ?? false }
+
+    /// Close the window early: the next change asks for Touch ID again.
+    func lockSettings() { settingsUnlockedUntil = nil }
+
+    /// Run a settings change off the main thread, behind Touch ID. The core
+    /// has the key sign its new settings (settings.rs), so the same approval
+    /// covers unlocking the key for that. Refreshes afterwards; errors are
+    /// shown with `failTitle`. `done` runs on the main thread after success.
+    /// `alwaysAsk`: Touch ID even inside the unlocked window (approving
+    /// changes someone else proposed).
+    func changeSettings(_ failTitle: String, reason: String = "change SSHush settings", alwaysAsk: Bool = false,
+                        _ body: @escaping (CoreAgent) throws -> Void, done: (() -> Void)? = nil) {
+        guard let agent else { return }
+        let unlocked = settingsUnlocked && !alwaysAsk
+        let bridge = self.bridge
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Result { () -> Bool in
+                if unlocked {
+                    try body(agent)
+                    return true
+                }
+                return try bridge.oneTouch(reason: reason) { try body(agent) } != nil
+            }
+            DispatchQueue.main.async {
+                switch outcome {
+                case .success(true):
+                    if !unlocked && !alwaysAsk { self.settingsUnlockedUntil = Date().addingTimeInterval(Self.settingsUnlockWindow) }
+                    self.refresh()
+                    done?()
+                case .success(false):
+                    self.refresh()  // cancelled
+                case .failure(let error):
+                    self.refresh()
+                    self.showError(failTitle, error)
+                }
+            }
+        }
+    }
+
+    /// Keys whose settings aren't the ones they signed: unapproved ones
+    /// aren't used; edited ones run on their approved settings.
+    var keysNeedingReview: [KeyInfo] { keys.filter(\.needsReview) }
+
+    // MARK: Settings file (~/.sshush/settings.json)
+
+    /// Changes waiting in the settings file, proposed by you or an AI agent
+    /// (core/src/settingsfile.rs). Only what the user approves takes effect.
+    @Published private(set) var proposal = SettingsProposal()
+    /// Who last asked for a review (`sshush review`), for the panel.
+    @Published private(set) var reviewRequestedBy: String?
+    private var notifiedDigest: String?
+
+    static let settingsFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".sshush/settings.json")
+
+    private func updateProposal(_ new: SettingsProposal) {
+        guard new != proposal else { return }
+        proposal = new
+        if !new.hasChanges {
+            reviewRequestedBy = nil
+            SettingsReviewPanel.hide()
+            return
+        }
+        if SettingsReviewPanel.isShown {
+            return  // it shows the new changes itself
+        }
+        // Edited without asking for a review: let the user know once.
+        if let digest = new.digest, digest != notifiedDigest {
+            notifiedDigest = digest
+            SettingsNotice.post(proposal: new)
+        }
+    }
+
+    /// `sshush review`: show the changes now.
+    fileprivate func reviewRequested(by caller: CallerInfo?) {
+        reviewRequestedBy = caller.map(\.displayName)
+        refresh()
+        // The proposal arrives with the background refresh; show the panel
+        // straight away and let it fill in.
+        SettingsReviewPanel.show(model: self)
+    }
+
+    func reviewProposal() {
+        SettingsReviewPanel.show(model: self)
+    }
+
+    /// The keys sign exactly the changes the user saw. Always Touch ID.
+    func approveProposal(_ proposal: SettingsProposal) {
+        guard let digest = proposal.digest else { return }
+        let names = proposal.changes.map { "“\($0.keyName)”" }.joined(separator: ", ")
+        changeSettings("Couldn't approve the changes", reason: "approve the settings changes to \(names)", alwaysAsk: true) { agent in
+            try agent.approveSettingsFile(digest: digest)
+        } done: {
+            SettingsReviewPanel.hide()
+        }
+    }
+
+    /// Throw the proposed changes away (puts the file back). Takes nothing
+    /// away from anyone, so no Touch ID.
+    func rejectProposal() {
+        guard let agent else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Result { try agent.rejectSettingsFile() }
+            DispatchQueue.main.async {
+                SettingsReviewPanel.hide()
+                self.refresh()
+                if case .failure(let error) = outcome { self.showError("Couldn't reject the changes", error) }
+            }
+        }
+    }
+
+    /// Watch ~/.sshush for edits to the settings file: the folder (editors
+    /// that save by replacing the file) and the file itself (ones that write
+    /// in place).
+    private var folderWatch: DispatchSourceFileSystemObject?
+    private var fileWatch: DispatchSourceFileSystemObject?
+    private var watchDebounce: DispatchWorkItem?
+
+    private func watchSettingsFile() {
+        let folder = Self.settingsFile.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        folderWatch = watch(folder.path, [.write]) { [weak self] in
+            self?.rewatchFile()
+            self?.settingsFileChanged()
+        }
+        rewatchFile()
+    }
+
+    private func rewatchFile() {
+        fileWatch?.cancel()
+        fileWatch = watch(Self.settingsFile.path, [.write, .extend, .delete, .rename]) { [weak self] in
+            self?.rewatchFile()
+            self?.settingsFileChanged()
+        }
+    }
+
+    private func watch(_ path: String, _ events: DispatchSource.FileSystemEvent, _ handler: @escaping () -> Void) -> DispatchSourceFileSystemObject? {
+        let fd = open(path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: events, queue: .main)
+        source.setEventHandler(handler: handler)
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
+
+    private func settingsFileChanged() {
+        watchDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        watchDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    /// `~/.sshush/bin/sshush` → the CLI in this app bundle, so agents can run
+    /// it by a fixed path wherever the app lives.
+    private func linkCLI() {
+        let cli = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sshush")
+        guard FileManager.default.isExecutableFile(atPath: cli.path) else { return }
+        let bin = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".sshush/bin")
+        let link = bin.appendingPathComponent("sshush")
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == cli.path { return }
+        do {
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: link)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: cli)
+        } catch {
+            NSLog("SSHush: couldn't link \(link.path): \(error)")
+        }
+    }
+
+    /// The keys sign their current settings.
+    func approveSettings(_ ids: [String], reason: String = "approve key settings") {
+        changeSettings("Couldn't approve the settings", reason: reason) { agent in
+            for id in ids { try agent.approveSettings(id) }
+        }
+    }
+
+    /// Back to the last approved settings.
+    func restoreSettings(_ key: KeyInfo) {
+        changeSettings("Couldn't restore the settings") { try $0.restoreSettings(key.id) }
     }
 
     func signCommits(with key: KeyInfo) {
-        do {
+        changeSettings("Couldn't set up git commit signing") { agent in
             if !key.policy.allowGitSigning {
                 var p = key.policy
                 p.allowGitSigning = true
-                try agent?.updateKey(key.id, policy: p)
+                try agent.updateKey(key.id, policy: p)
             }
             try GitSigning.enable(with: key)
-        } catch {
-            showError("Couldn't set up git commit signing", error)
         }
-        refresh()
     }
 
     func stopSigningCommits() {
-        do { try GitSigning.disable() } catch { showError("Couldn't change your git config", error) }
-        refresh()
+        changeSettings("Couldn't change your git config") { _ in try GitSigning.disable() }
     }
 
     var sshEnabled: Bool { sshSetup?.include == .installed }
@@ -275,14 +481,15 @@ final class AppModel: ObservableObject {
     /// One click: put SSHush's Include at the top of ~/.ssh/config. From then
     /// on, servers added to keys in the app apply to ssh immediately.
     func enableSSH() {
-        perform("Couldn't update your ssh config") { try $0.setSSHSetup(enabled: true) }
+        changeSettings("Couldn't update your ssh config") { _ = try $0.setSSHSetup(enabled: true) }
     }
 
     func disableSSH() {
-        perform("Couldn't update your ssh config") { try $0.setSSHSetup(enabled: false) }
+        changeSettings("Couldn't update your ssh config") { _ = try $0.setSSHSetup(enabled: false) }
     }
 
     func lockAll() {
+        settingsUnlockedUntil = nil
         endReason = "locked"
         agent?.lockAll()
         refresh()
@@ -364,6 +571,8 @@ final class AppModel: ObservableObject {
                 info = try agent.addHardwareKey(
                     name: choice.name, comment: "\(NSUserName())@\(host) (SSHush, Secure Enclave)",
                     algorithm: EnclaveSigningKey.algorithm, publicKey: publicKey, hardware: ref)
+                // The new key signs its settings, so SSHush will use it.
+                approveSettings([info.id], reason: "finish setting up “\(info.name)”")
             }
             refresh()
             return info.id
@@ -387,7 +596,11 @@ final class AppModel: ObservableObject {
         let id = Self.yubiKeySetup(cards: cards) { name, serial, slot, pin, save in
             try agent.addPivKey(name: name, serial: serial, slot: slot, pin: pin, savePin: save).id
         }
-        if id != nil { refresh() }
+        if let id {
+            refresh()
+            // The YubiKey signs the key's settings (may want a touch).
+            approveSettings([id], reason: "finish setting up the YubiKey key")
+        }
         return id
     }
 
@@ -503,7 +716,7 @@ final class AppModel: ObservableObject {
             title: "Stop saving the PIN for “\(key.name)”?",
             message: "SSHush deletes the saved copy and asks for the PIN the first time the key is used after the keys lock. Make sure you have it in your password manager.",
             confirm: "Stop Saving") {
-            perform("Couldn't change the PIN setting") { _ = try $0.forgetHardwareSecret(keyId: key.id) }
+            changeSettings("Couldn't change the PIN setting") { _ = try $0.forgetHardwareSecret(keyId: key.id) }
         }
     }
 
@@ -531,12 +744,17 @@ final class AppModel: ObservableObject {
     }
 
     func rename(_ key: KeyInfo, to name: String) {
-        perform("Couldn't rename the key") { try $0.updateKey(key.id, name: name) }
+        changeSettings("Couldn't rename the key") { try $0.updateKey(key.id, name: name) }
     }
 
     func setPolicy(_ key: KeyInfo, _ policy: KeyPolicy) {
         let addedFirstServer = policy.hosts.count > key.policy.hosts.count
-        perform("Couldn't save the key's settings") { try $0.updateKey(key.id, policy: policy) }
+        changeSettings("Couldn't save the key's settings", { try $0.updateKey(key.id, policy: policy) }) {
+            self.offerSSHSetup(addedFirstServer: addedFirstServer, policy: policy)
+        }
+    }
+
+    private func offerSSHSetup(addedFirstServer: Bool, policy: KeyPolicy) {
         if addedFirstServer, !sshEnabled, !askedToEnableSSH {
             askedToEnableSSH = true
             let names = hostSummary(policy.hosts)
@@ -562,8 +780,11 @@ final class AppModel: ObservableObject {
                 : "SSHush's encrypted copy will be removed. This can't be undone unless you have another copy of the key.",
             confirm: "Delete", destructive: true)
         else { return }
-        if gitSigning.keyId == key.id { stopSigningCommits() }
-        perform("Couldn't delete the key") { try $0.deleteKey(key.id) }
+        let wasSigningKey = gitSigning.keyId == key.id
+        changeSettings("Couldn't delete the key") { agent in
+            if wasSigningKey { try GitSigning.disable() }
+            try agent.deleteKey(key.id)
+        }
     }
 
     func export(_ key: KeyInfo) {
@@ -690,26 +911,17 @@ final class AppModel: ObservableObject {
             message: "SSHush can make \(templates.count == 1 ? "a new key" : "new keys") in this Mac's Secure Enclave with the same name, servers and rules. Add \(templates.count == 1 ? "its public key" : "their public keys") to those servers before using \(templates.count == 1 ? "it" : "them").",
             confirm: templates.count == 1 ? "Create Key" : "Create Keys")
         else { return }
-        guard let agent else { return }
         let host = ProcessInfo.processInfo.hostName.replacingOccurrences(of: ".local", with: "")
-        for t in templates {
-            do {
+        // Each new key signs its settings (Touch ID once for all of them).
+        changeSettings("Couldn't create the replacement keys", reason: "set up \(names)") { agent in
+            for t in templates {
                 let (publicKey, ref) = try EnclaveSigningKey.create(everySignature: t.everySignature ?? false)
                 let info = try agent.addHardwareKey(
                     name: t.name, comment: "\(NSUserName())@\(host) (SSHush, Secure Enclave)",
                     algorithm: EnclaveSigningKey.algorithm, publicKey: publicKey, hardware: ref)
-                if let policy = t.policy { try agent.updateKey(info.id, policy: policy) }
-            } catch {
-                showError("Couldn't create “\(t.name)”", error)
+                try agent.updateKey(info.id, policy: t.policy ?? KeyPolicy())
             }
         }
-        refresh()
-    }
-
-    private func perform(_ what: String, _ body: (CoreAgent) throws -> Void) {
-        guard let agent else { return }
-        do { try body(agent) } catch { showError(what, error) }
-        refresh()
     }
 
     private func showError(_ title: String, _ error: Error) {
@@ -930,7 +1142,9 @@ final class PlatformBridge: CorePlatform {
         } else {
             Thread.current.threadDictionary.removeObject(forKey: Self.contextKey)
         }
-        defer { context?.invalidate() }  // one use; nothing long-lived
+        // One use, nothing long-lived; a `oneTouch` batch invalidates its own.
+        let batch = Thread.current.threadDictionary[Self.batchContextKey] as? LAContext
+        defer { if let context, context !== batch { context.invalidate() } }
         let signature = try HardwareKeys.sign(request, context: context)
         if needsTouch {
             sessionLock.withLock { hardwareUnlockedAt = Date() }
@@ -1012,6 +1226,9 @@ final class PlatformBridge: CorePlatform {
             return
         case "touch_done", "plug_in_done":
             DispatchQueue.main.async { TouchHint.hide() }
+            return
+        case "review_settings":
+            DispatchQueue.main.async { [weak self] in self?.model?.reviewRequested(by: event.caller) }
             return
         default:
             break

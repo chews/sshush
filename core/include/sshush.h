@@ -123,6 +123,19 @@ char *sshush_agent_export_openssh(const SshushAgent *agent, const char *key_id,
 char *sshush_agent_export_transfer(const SshushAgent *agent, const char *request_json);
 // Import a file from sshush_agent_export_transfer. {"ok": ImportReport}
 char *sshush_agent_import_transfer(const SshushAgent *agent, const char *file);
+// Settings signed by the key (settings.rs). Approve: the key signs the
+// current settings (Touch ID / PIN / touch). Restore: back to the last
+// approved ones after an outside change. Both {"ok": KeyInfo}.
+char *sshush_agent_approve_settings(const SshushAgent *agent, const char *key_id);
+char *sshush_agent_restore_settings(const SshushAgent *agent, const char *key_id);
+
+/* ~/.sshush/settings.json, the file you or an AI agent can edit: what's
+ * waiting in it ({"ok": Proposal}), approving exactly what the user was shown
+ * (digest from the proposal; may prompt, never on the main thread), or
+ * throwing it away. */
+char *sshush_agent_settings_proposal(const SshushAgent *agent);
+char *sshush_agent_approve_settings_file(const SshushAgent *agent, const char *digest);
+char *sshush_agent_reject_settings_file(const SshushAgent *agent);
 char *sshush_agent_delete_key(const SshushAgent *agent, const char *key_id);
 // name and policy_json (a KeyPolicy) may each be NULL to leave unchanged.
 char *sshush_agent_update_key(const SshushAgent *agent, const char *key_id,
