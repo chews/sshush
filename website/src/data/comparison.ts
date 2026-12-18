@@ -18,7 +18,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Where the private key lives',
     cells: {
-      sshush: { level: 'yes', text: 'Encrypted on disk, unwrapped only via the Secure Enclave' },
+      sshush: { level: 'yes', text: 'Encrypted to the Secure Enclave, or generated inside it, or on a YubiKey' },
       secretive: { level: 'yes', text: 'Generated inside the Secure Enclave' },
       native: { level: 'yes', text: 'Generated inside the Secure Enclave' },
       onepassword: { level: 'partial', text: 'In your 1Password vault, synced to its servers' },
@@ -27,7 +27,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Key types',
     cells: {
-      sshush: { level: 'yes', text: 'Ed25519 (ECDSA and RSA on import)' },
+      sshush: { level: 'yes', text: 'Ed25519, Secure Enclave P-256, YubiKey PIV (ECDSA and RSA on import)' },
       secretive: { level: 'partial', text: 'ECDSA P-256 only' },
       native: { level: 'partial', text: 'ECDSA P-256 only' },
       onepassword: { level: 'yes', text: 'Ed25519 and RSA' },
@@ -54,7 +54,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Use your existing ~/.ssh keys',
     cells: {
-      sshush: { level: 'yes', text: 'Import, then optionally rotate' },
+      sshush: { level: 'yes', text: 'Import key files or from 1Password, then optionally rotate' },
       secretive: { level: 'no', text: 'New keys only' },
       native: { level: 'no', text: 'New keys only' },
       onepassword: { level: 'yes', text: 'Import' },
@@ -63,7 +63,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Back up or move a key',
     cells: {
-      sshush: { level: 'yes', text: 'Deliberate, encrypted export from the app only. Per-key opt-out for hardware-bound keys' },
+      sshush: { level: 'yes', text: 'Encrypted transfer to another Mac or export, from the app only. Hardware-bound keys never leave' },
       secretive: { level: 'no', text: 'Never leaves this Mac, by design' },
       native: { level: 'no', text: 'Never leaves this Mac, by design' },
       onepassword: { level: 'yes', text: 'Synced to all your devices' },
@@ -72,7 +72,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'How often you approve',
     cells: {
-      sshush: { level: 'yes', text: 'Once per app or session, until screen lock. Stricter per key if you want' },
+      sshush: { level: 'yes', text: 'Once per app or terminal session (optionally one repo), until screen lock. Stricter per key if you want' },
       secretive: { level: 'partial', text: 'Per signature, or not at all' },
       native: { level: 'partial', text: 'Per signature' },
       onepassword: { level: 'yes', text: 'Once per app, until 1Password locks' },
@@ -81,19 +81,37 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Knows who is asking',
     cells: {
-      sshush: { level: 'yes', text: 'App, full process chain, destination host and operation' },
+      sshush: { level: 'yes', text: 'App, full process chain, AI agent, destination host, repository and operation' },
       secretive: { level: 'partial', text: 'Shows the requesting app' },
       native: { level: 'no', text: 'No' },
       onepassword: { level: 'partial', text: 'Shows the requesting app' },
     },
   },
   {
-    label: 'Custom policy rules',
+    label: 'Recognizes AI coding agents',
     cells: {
-      sshush: { level: 'yes', text: 'Rules by app, host, process and operation type' },
+      sshush: { level: 'yes', text: 'Claude Code, Codex and Cursor Agent by name; can ask every time for them' },
       secretive: { level: 'no', text: 'No' },
       native: { level: 'no', text: 'No' },
       onepassword: { level: 'no', text: 'No' },
+    },
+  },
+  {
+    label: 'Custom policy rules',
+    cells: {
+      sshush: { level: 'yes', text: 'Per key: allowed servers (pinned host keys), commit signing, forwarding, stricter for AI agents' },
+      secretive: { level: 'no', text: 'No' },
+      native: { level: 'no', text: 'No' },
+      onepassword: { level: 'no', text: 'No' },
+    },
+  },
+  {
+    label: 'Settings protected from tampering',
+    cells: {
+      sshush: { level: 'yes', text: 'Each key signs its settings; agents can only propose changes you approve' },
+      secretive: { level: 'partial', text: 'Few settings to protect' },
+      native: { level: 'partial', text: 'Few settings to protect' },
+      onepassword: { level: 'partial', text: 'Inside the 1Password app' },
     },
   },
   {
@@ -126,7 +144,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Status',
     cells: {
-      sshush: { level: 'partial', text: 'In development' },
+      sshush: { level: 'partial', text: 'Early preview, open source (MIT)' },
       secretive: { level: 'yes', text: 'Stable, open source' },
       native: { level: 'yes', text: 'Built in' },
       onepassword: { level: 'yes', text: 'Stable, commercial' },

@@ -1,103 +1,281 @@
 ---
 import Base from '../layouts/Base.astro';
+import ApprovalPanel from '../components/ApprovalPanel.astro';
+
+const repo = 'https://github.com/theoephraim/sshush';
+
+const pillars = [
+  {
+    title: 'It knows who is asking',
+    body: 'Every request shows the app, the full process chain with code signers, the server (checked against its pinned host key) and the repository. You see exactly what you\u2019re approving.',
+  },
+  {
+    title: 'You approve once, for the right scope',
+    body: 'One Touch ID covers a terminal session or an app until you lock your Mac, optionally for one repository only. Anything running in a VM or container always asks.',
+  },
+  {
+    title: 'Agent-native',
+    body: 'Claude Code, Codex and Cursor Agent are recognized by name, even when they run git through a shell, and can be set to ask every time. Agents can set SSHush up for you, but every change waits for your Touch ID.',
+  },
+];
+
+// Why it helps even with a YubiKey.
+const yubikey = [
+  {
+    title: 'A blinking key doesn\u2019t say who\u2019s asking',
+    body: 'When it flashes, is that your git push, your agent\u2019s, or a package\u2019s install script? SSHush shows the caller, the server and the repo first, and puts what the touch is for on screen while it waits.',
+  },
+  {
+    title: 'A touch proves you\u2019re there, not what you meant',
+    body: 'After the tenth touch of the day, you touch without looking. SSHush holds the key to the servers you assigned: requests for anything else are refused before the key even blinks.',
+  },
+  {
+    title: 'Keep the key you have',
+    body: 'Use a PIV key already on your YubiKey, or make one. Touch and PIN still apply; keep the PIN in the Secure Enclave or type it each time. SSHush adds the rules around it.',
+  },
+];
+
+// The usual options, and SSHush.
+const options = [
+  { who: 'A plain ssh-agent', how: 'Never asks', note: 'Anything running as you can use your keys.' },
+  { who: 'Hardware-only agents', how: 'Ask for every signature', note: 'Until you get tired of it and switch prompts off.' },
+  { who: 'Once-per-app agents', how: 'Ask once, with little context', note: 'An app name, not who in it is asking or for which server.' },
+  { who: 'SSHush', how: 'Asks once per session, and shows you everything', note: 'The caller, its process chain, the server and the repo.', ours: true },
+];
 
 const features = [
   {
-    title: 'Hardware-gated keys',
-    body: 'Keys are encrypted at rest and only unwrapped through the Secure Enclave. No plain key files for any process to read.',
+    title: 'Hardware-protected keys',
+    body: 'Ed25519 keys encrypted to the Secure Enclave, Secure Enclave keys that can never leave the Mac, or YubiKey PIV keys with PIN and touch.',
   },
   {
-    title: 'Approve per session, not per signature',
-    body: 'One Touch ID prompt unlocks a key for an app or terminal session, so git and ssh stay fast without a prompt on every push.',
-  },
-  {
-    title: 'Caller-aware policy',
-    body: 'Decisions look at who is really asking: the app, the process chain, the destination host and the kind of operation.',
+    title: 'Only the servers you assign',
+    body: 'One Include line in ~/.ssh/config. SSHush handles the hosts you give each key; everything else keeps the agent it has now.',
   },
   {
     title: 'Works with any Git host',
-    body: 'Standard ssh-agent protocol and ordinary Ed25519 keys. Authentication and SSHSIG commit signing, with no server-side setup.',
+    body: 'The standard agent protocol and ordinary public keys. SSH sign-in and commit signing, with nothing new on the server.',
+  },
+  {
+    title: 'Commit signing in one click',
+    body: 'Sets up SSH commit signing through a single [include] in ~/.gitconfig, safe to keep in dotfiles shared with other Macs.',
+  },
+  {
+    title: 'Bring your keys',
+    body: 'Import key files from ~/.ssh, or straight from 1Password. Keep using them while you rotate to new ones.',
+  },
+  {
+    title: 'Move to another Mac',
+    body: 'Keys and their settings go in one file encrypted to the other Mac. Hardware keys bring their settings and get a fresh key.',
   },
   {
     title: 'Post-quantum where it counts',
-    body: 'Everything SSHush encrypts or exchanges uses hybrid post-quantum schemes, with the Secure Enclave holding the ML-KEM half.',
+    body: 'Everything SSHush encrypts uses hybrid ML-KEM-768 + P-256, with the Secure Enclave holding the private half.',
   },
   {
-    title: 'Native menu bar app',
-    body: 'Lock state, recent requests, approval prompts and per-key settings, right in the macOS menu bar.',
+    title: 'A native menu bar app',
+    body: 'Lock state, active sessions, recent requests and approval prompts, in the menu bar. No account, no cloud.',
   },
 ];
 ---
 <Base>
   <main>
     <header class="hero">
-      <p class="tag">macOS · early development</p>
-      <h1><span class="prompt">$</span> sshu.sh</h1>
+      <p class="tag">macOS 26 · open source · early preview</p>
+      <h1>An SSH agent for the <em>agentic era.</em></h1>
       <p class="lede">
-        A policy-aware SSH agent. Hardware-protected keys, Touch&nbsp;ID approval,
-        and rules that know which app is asking.
+        SSHush asks before anything uses your SSH keys. You see who’s asking and why, then decide
+        what to allow, and for how long. Works with all your keys: the ones you already have,
+        hardware-bound Secure&nbsp;Enclave keys, and YubiKeys.
       </p>
-      <pre class="term"><code><span class="c"># point ssh and git at the agent</span>
-export SSH_AUTH_SOCK=~/.sshush/agent.sock
+      <div class="cta">
+        <a class="button primary" href="#install">Install</a>
+        <a class="button" href={repo}>View on GitHub</a>
+      </div>
+      <div class="demo">
+        <pre class="term"><code><span class="c">$</span> claude "fix the flaky test and push"
+<span class="c">  …</span>
+<span class="c">  ⏺ Bash(git push origin main)</span>
+<span class="cursor">▍</span></code></pre>
 
-git push
-<span class="ok">✓ approved via Touch ID</span> <span class="c">· Terminal · github.com · session</span></code></pre>
+        <ApprovalPanel />
+      </div>
+      <p class="demo-caption">
+        <code>git push</code> waits while SSHush asks: who wants the key, for which server and repo, and
+        how long to remember your answer. One touch, and the push goes through. (An illustration of
+        the real panel: click around.)
+      </p>
     </header>
+
+    <section class="problem">
+      <h2>Approve every action, or approve blind</h2>
+      <p>
+        Anything running as you can ask your SSH agent to sign: a coding agent, an editor extension,
+        the install script of a package you just added. Most agents leave you a bad choice.
+      </p>
+      <div class="options">
+        {options.map((o) => (
+          <div class={o.ours ? 'option ours' : 'option'}>
+            <span class="who">{o.who}</span>
+            <strong>{o.how}</strong>
+            <span class="note">{o.note}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+
+    <section class="pillars">
+      {pillars.map((p) => (
+        <article>
+          <h2>{p.title}</h2>
+          <p>{p.body}</p>
+        </article>
+      ))}
+    </section>
+
+    <section class="yubikey">
+      <h2>Already use a YubiKey? It still helps.</h2>
+      <p class="intro">Hardware keeps the key from being copied. It doesn’t decide who gets to use it.</p>
+      <div class="ycols">
+        {yubikey.map((y) => (
+          <article>
+            <h3>{y.title}</h3>
+            <p>{y.body}</p>
+          </article>
+        ))}
+      </div>
+    </section>
 
     <section class="features">
       {features.map((f) => (
         <article>
-          <h2>{f.title}</h2>
+          <h3>{f.title}</h3>
           <p>{f.body}</p>
         </article>
       ))}
     </section>
 
+    <section class="install" id="install">
+      <h2>Install</h2>
+      <p>
+        There are no prebuilt downloads yet. You build it on your Mac, which takes a couple of minutes and
+        means you (or your coding agent) can read every line first.
+      </p>
+      <pre class="term"><code>git clone {repo}.git
+cd sshush
+scripts/build-app.sh --install</code></pre>
+      <p class="small">
+        Needs an Apple silicon Mac on macOS 26 or later, Xcode 26 or the Command Line Tools, and
+        Rust. SSHush appears in the menu bar: create or import a key, add your servers, then turn on
+        SSH in Setup. Full instructions are in the <a href={`${repo}#readme`}>README</a>.
+      </p>
+      <p class="warn">
+        Early preview: SSHush hasn’t had a security audit yet. Keep your old key as a fallback until
+        you trust it.
+      </p>
+    </section>
+
     <section class="compare">
       <h2>Why not Secretive, the macOS Keychain or 1Password?</h2>
       <p>
-        Secure Enclave–only agents prompt on every signature and lock you into P-256.
-        1Password approves once per app, but keeps keys in its cloud vault and has no custom
-        rules for who can use them. SSHush gives you hardware-protected keys and approval
-        once per session, plus rules about which callers get access. It uses ordinary
-        Ed25519 keys that work with every SSH client and Git host, and runs alongside
-        whatever agent you already have.
+        Secure Enclave–only agents make you approve every signature and only do P-256. 1Password
+        approves once per app, with little context, keeps keys in its cloud vault and can’t limit
+        which servers a key is for. None of them can tell an AI agent from you. SSHush gives you hardware protection, approval
+        once per session, and per-key rules, with ordinary keys every Git host accepts. It runs
+        alongside whatever agent you have now.
       </p>
       <a href="/compare">See the full comparison →</a>
     </section>
 
     <footer>
-      <p>SSHush is a work in progress. Not yet available for download.</p>
+      <p>SSHush is open source (MIT) and an early preview. <a href={repo}>GitHub</a></p>
     </footer>
   </main>
 </Base>
 
 <style>
   main { max-width: 960px; margin: 0 auto; padding: 3rem 1.5rem; }
-  .hero { margin-bottom: 4rem; }
+  section { margin-top: 5rem; }
+  h2 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 0.75rem; }
+  .small { font-size: 0.9rem; color: var(--muted); }
+
   .tag {
     font-family: var(--mono); font-size: 0.8rem; color: var(--muted);
     text-transform: uppercase; letter-spacing: 0.08em; margin: 0 0 1rem;
   }
-  h1 { font-family: var(--mono); font-size: clamp(2.5rem, 8vw, 4.5rem); margin: 0; line-height: 1.1; }
-  .prompt { color: var(--accent); }
-  .lede { font-size: 1.25rem; color: var(--muted); max-width: 36rem; margin: 1.25rem 0 2rem; }
+  h1 { font-size: clamp(2rem, 5.5vw, 3.4rem); line-height: 1.1; margin: 0; max-width: 18ch; letter-spacing: -0.02em; }
+  h1 em { font-style: normal; color: var(--accent); }
+  .lede { font-size: 1.2rem; color: var(--muted); max-width: 40rem; margin: 1.25rem 0 1.75rem; }
+  .cta { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 2rem; }
+  .button {
+    font-family: var(--mono); font-size: 0.95rem; text-decoration: none; padding: 0.6rem 1.1rem;
+    border: 1px solid var(--line); border-radius: 6px; color: var(--fg);
+  }
+  .button:hover { border-color: var(--muted); }
+  .button.primary { background: var(--accent); border-color: var(--accent); color: #08090b; font-weight: 600; }
+
   .term {
     background: #08090b; border: 1px solid var(--line); border-radius: 8px;
-    padding: 1.25rem 1.5rem; overflow-x: auto; margin: 0; font-size: 0.95rem;
+    padding: 1.25rem 1.5rem; overflow-x: auto; margin: 0; font-size: 0.88rem; line-height: 1.55;
   }
+  @media (max-width: 600px) { .term { font-size: 0.75rem; padding: 1rem; } }
   .term .c { color: var(--muted); }
   .term .ok { color: var(--accent); }
-  .features {
-    display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line);
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  .term b { color: var(--fg); }
+
+  .demo { position: relative; }
+  .demo .term { padding-bottom: 1.5rem; }
+  .cursor { color: var(--accent); animation: blink 1.1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
+  .demo :global(.approval) { margin: -0.75rem 0 0 1.5rem; }
+  .demo-caption { color: var(--muted); font-size: 0.88rem; margin: 0.9rem 0 0; max-width: 40rem; }
+  @media (max-width: 600px) { .demo :global(.approval) { margin-left: 0; } }
+
+  .problem > h2, .problem > p { max-width: 44rem; }
+  .problem p { color: var(--muted); font-size: 1.05rem; }
+  .options {
+    display: grid; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px;
+    overflow: hidden; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin-top: 1.5rem;
   }
-  .features article { background: var(--bg); padding: 1.5rem; }
-  .features h2 { font-size: 1rem; margin: 0 0 0.5rem; }
-  .features p { margin: 0; color: var(--muted); font-size: 0.95rem; }
-  .compare { margin-top: 4rem; max-width: 44rem; }
-  .compare h2 { font-size: 1.35rem; margin: 0 0 0.75rem; }
+  .option { background: var(--bg); padding: 1.1rem 1.25rem; display: flex; flex-direction: column; gap: 0.3rem; }
+  .option .who { font-family: var(--mono); font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .option strong { font-size: 1.02rem; line-height: 1.3; }
+  .option .note { color: var(--muted); font-size: 0.88rem; }
+  .option.ours { background: #11201a; }
+  .option.ours .who, .option.ours strong { color: var(--accent); }
+
+  .pillars {
+    display: grid; gap: 2rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+  .pillars h2 { font-size: 1.15rem; }
+  .pillars h2::before { content: '▸ '; color: var(--accent); }
+  .pillars p { margin: 0; color: var(--muted); }
+
+
+  .yubikey .intro { color: var(--muted); margin: 0 0 1.5rem; max-width: 44rem; }
+  .ycols { display: grid; gap: 2rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .ycols h3 { font-size: 1.02rem; margin: 0 0 0.4rem; line-height: 1.3; }
+  .ycols p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+
+  .features {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    border-top: 1px solid var(--line); border-left: 1px solid var(--line);
+  }
+  .features article { padding: 1.25rem 1.5rem; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .features h3 { font-size: 1rem; margin: 0 0 0.4rem; }
+  .features p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+
+  .install { max-width: 44rem; }
+  .install p { color: var(--muted); }
+  .install .term { margin: 1rem 0; }
+  .warn {
+    border-left: 3px solid #e0b35e; padding: 0.4rem 0 0.4rem 0.9rem; font-size: 0.92rem;
+  }
+
+  .compare { max-width: 44rem; }
   .compare p { color: var(--muted); margin: 0 0 1rem; }
   .compare a { font-family: var(--mono); text-decoration: none; }
-  footer { margin-top: 3rem; color: var(--muted); font-size: 0.9rem; font-family: var(--mono); }
+
+  footer { margin-top: 5rem; color: var(--muted); font-size: 0.9rem; font-family: var(--mono); }
 </style>

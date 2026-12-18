@@ -5,7 +5,7 @@ interface Props {
 }
 const {
   title = 'SSHush — a policy-aware SSH agent',
-  description = 'An SSH agent for macOS with Secure Enclave–protected keys, Touch ID approval, and per-app session policy.',
+  description = 'An SSH agent for macOS that shows who is asking for your keys, AI coding agents included. Touch ID approval once per session, keys protected by the Secure Enclave or a YubiKey.',
 } = Astro.props;
 const canonical = new URL(Astro.url.pathname, Astro.site);
 ---
@@ -26,6 +26,8 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     <nav class="site-nav">
       <a href="/" class="brand"><span>$</span> sshush</a>
       <a href="/compare" aria-current={Astro.url.pathname.startsWith('/compare') ? 'page' : undefined}>Compare</a>
+      <a href="/#install">Install</a>
+      <a href="https://github.com/theoephraim/sshush">GitHub</a>
     </nav>
     <slot />
   </body>

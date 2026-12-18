@@ -1,0 +1,405 @@
+---
+import { touchIdPath } from './touch-id';
+
+// An interactive illustration of SSHush's approval panel, for the home page.
+//
+// KEEP IN SYNC with the real panel: app/Sources/SSHush/ApprovalPrompt.swift
+// (`PromptView` header and details, `Pill` / `KeyPill` / `CommandPill` /
+// `BranchChip`, `requestText`, `DurationControl` and `ApprovalDuration`, the
+// `Segmented` who/repo controls, `summary`, `ProcessChainPopover` /
+// `ProcessRow`, `SignerBadge`, the action bar). Wording, colours and layout
+// below are copied from there; change both together.
+
+const request = {
+  agent: 'Claude Code',
+  app: 'Terminal',
+  host: 'github.com',
+  user: 'git',
+  // `KeyPill`: software key = blue key.horizontal.fill.
+  key: 'Work laptop',
+  command: { name: 'git', args: 'push origin main' },
+  repo: 'acme/api',
+  service: 'GitHub',
+  branch: 'main',
+};
+
+// Peer first, like the real chain.
+const chain = [
+  { name: 'ssh', path: '/usr/bin/ssh', pid: 48213, signer: 'Apple', icon: 'exec' },
+  { name: 'git', path: '/usr/bin/git', pid: 48212, signer: 'Apple', icon: 'exec' },
+  { name: 'zsh', path: '/bin/zsh', pid: 48190, signer: 'Apple', icon: 'exec' },
+  { name: 'claude', path: '~/.local/bin/claude', pid: 47702, signer: 'Developer ID', icon: 'exec' },
+  { name: 'zsh', path: '/bin/zsh', pid: 31877, signer: 'Apple', icon: 'exec' },
+  { name: 'login', path: '/usr/bin/login', pid: 31876, signer: 'Apple', icon: 'exec' },
+  { name: 'Terminal', path: '/System/Applications/Utilities/Terminal.app', pid: 31870, signer: 'Apple', icon: 'terminal' },
+];
+
+// `ApprovalDuration.timed` and their `shortLabel`s.
+const timed = ['15 min', '1 hour', '8 hours'];
+
+// Small stand-ins for the SF Symbols the panel uses.
+const keyIcon = 'M7 7.5a4.5 4.5 0 1 0 4.2 6H15.5v2h2v-2H19v2h2v-5H11.2A4.5 4.5 0 0 0 7 7.5Zm0 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z';
+const sparkles = 'M10 3l1.6 4.4L16 9l-4.4 1.6L10 15l-1.6-4.4L4 9l4.4-1.6L10 3Zm8 9l.8 2.2L21 15l-2.2.8L18 18l-.8-2.2L15 15l2.2-.8L18 12Z';
+---
+<div class="approval" data-agent={request.agent} data-app={request.app} data-repo={request.repo}>
+  <figure class="panel" aria-label="The SSHush approval panel (interactive illustration)">
+    <div class="body">
+      <div class="p-head">
+        <!-- The caller's app icon with SSHush's key badge. -->
+        <div class="app-icon" aria-hidden="true">
+          <span class="term-glyph">&gt;_</span>
+          <span class="badge"><svg viewBox="0 0 24 24" width="9" height="9" fill="currentColor" fill-rule="evenodd"><path d={keyIcon}/></svg></span>
+        </div>
+        <div>
+          <div class="p-who">
+            <b>{request.agent}</b> <span class="m">in {request.app}</span>
+            <span class="ai"><svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor"><path d={sparkles}/></svg>AI agent</span>
+          </div>
+          <div class="p-what"><span class="m">wants to sign in to</span> <b>{request.host}</b> <span class="m">as</span> <b>{request.user}</b></div>
+        </div>
+      </div>
+
+      <dl class="p-fields">
+        <dt>Key</dt>
+        <dd>
+          <span class="pill blue">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" fill-rule="evenodd" class="tint"><path d={keyIcon}/></svg>
+            <span class="medium">{request.key}</span>
+          </span>
+        </dd>
+        <dt>Command</dt>
+        <dd><span class="pill gray mono"><b>{request.command.name}</b> {request.command.args}</span></dd>
+        <dt>Repo</dt>
+        <dd class="row">
+          <span class="pill purple">{request.repo} <span class="m">{request.service}</span></span>
+          <span class="pill gray mono">
+            <!-- arrow.triangle.branch -->
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="tint"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 3v12.5"/><path d="M18 8.5c0 5-6 4-11 8"/></svg>
+            {request.branch}
+          </span>
+        </dd>
+        <dt>Chain</dt>
+        <dd>
+          <span class="anchor">
+            <button type="button" class="link" data-toggle="chain" aria-expanded="false">{chain.length} processes <span class="chev-r" aria-hidden="true">›</span></button>
+            <div class="popover" data-popover="chain" hidden>
+              <div class="pop-head">Process chain <span class="count">{chain.length}</span></div>
+              <ul>
+                {chain.map((p) => (
+                  <li>
+                    <span class={`picon ${p.icon}`} aria-hidden="true">{p.icon === 'terminal' ? '>_' : 'exec'}</span>
+                    <span class="pmain">
+                      <span class="pline"><b>{p.name}</b> <code class="m">{p.path}</code></span>
+                      <span class="pline small">
+                        <span class="m">PID {p.pid}</span>
+                        <span class={p.signer === 'Apple' ? 'signer trusted' : 'signer'}>
+                          {p.signer === 'Apple'
+                            ? <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5l2.3 1.7 2.8-.2 1 2.7 2.4 1.5-.7 2.8 1 2.6-2.2 1.8-.4 2.8-2.8.5L13.8 20l-1.8 1.5L10.2 20l-1.6-2.3-2.8-.5-.4-2.8L3.2 12.6l1-2.6-.7-2.8L6 5.7l1-2.7 2.8.2z"/><path d="M8.5 12l2.4 2.4 4.6-4.8"/></svg>
+                            : <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2.5l2.3 1.7 2.8-.2 1 2.7 2.4 1.5-.7 2.8 1 2.6-2.2 1.8-.4 2.8-2.8.5L13.8 20l-1.8 1.5L10.2 20l-1.6-2.3-2.8-.5-.4-2.8L3.2 12.6l1-2.6-.7-2.8L6 5.7l1-2.7 2.8.2z"/></svg>}
+                          {p.signer}
+                        </span>
+                      </span>
+                    </span>
+                    <span class="chev" aria-hidden="true">›</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </span>
+        </dd>
+      </dl>
+    </div>
+
+    <!-- The choices: a full-width band, like the real panel. -->
+    <div class="choices">
+      <div class="p-section">Remember this approval</div>
+      <dl class="p-fields">
+        <dt>For</dt>
+        <dd>
+          <span class="seg" data-group="duration">
+            <button type="button" data-value="once">Once</button>
+            <span class="timed">
+              <button type="button" data-value="timed" data-timed>1 hour</button><button type="button" class="chevron" data-toggle="menu" aria-label="Choose how long" aria-expanded="false">⌄</button>
+              <span class="menu" data-popover="menu" role="menu" hidden>
+                {timed.map((t) => <button type="button" role="menuitemradio" data-pick={t} aria-checked={t === '1 hour' ? 'true' : 'false'}>{t}</button>)}
+              </span>
+            </span>
+            <button type="button" data-value="locked" class="on">Until locked</button>
+          </span>
+        </dd>
+        <dt>Who</dt>
+        <dd>
+          <span class="seg" data-group="who">
+            <button type="button" data-value="session" class="on">This session</button>
+            <button type="button" data-value="app">All of {request.app}</button>
+          </span>
+        </dd>
+        <dt>Repos</dt>
+        <dd>
+          <span class="seg" data-group="repo">
+            <button type="button" data-value="this" class="on">This repo</button>
+            <button type="button" data-value="any">Any repo</button>
+          </span>
+        </dd>
+      </dl>
+      <p class="p-summary" data-summary></p>
+    </div>
+
+    <div class="p-actions">
+      <span class="btn">Deny</span>
+      <span class="p-touch"><b>Authorize with Touch ID</b><small>Use Password…</small></span>
+      <span class="fp" aria-hidden="true">
+        <!-- Apple's Touch ID glyph, with a scan line that sweeps up it. -->
+        <svg viewBox="0 0 367.65 367.44" width="34" height="34">
+          <defs>
+            <linearGradient id="tid-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#d00051"/>
+              <stop offset="0.12" stop-color="#d00051"/>
+              <stop offset="0.86" stop-color="#ff2ef4"/>
+              <stop offset="1" stop-color="#ff2ef4"/>
+            </linearGradient>
+            <path id="tid-glyph" d={touchIdPath} transform="translate(-6869.5583,-216.22701) matrix(1.3333333,0,0,-1.3333333,6894.4752,318.78253)"/>
+            <clipPath id="tid-scan"><circle class="scan" cx="184" cy="184" r="262"/></clipPath>
+          </defs>
+          <use href="#tid-glyph" fill="url(#tid-grad)" class="base"/>
+          <g clip-path="url(#tid-scan)"><use href="#tid-glyph" fill="url(#tid-grad)" class="lit"/></g>
+        </svg>
+      </span>
+    </div>
+  </figure>
+</div>
+
+<script>
+  // Mirrors `PromptModel.summary` in ApprovalPrompt.swift.
+  for (const root of document.querySelectorAll<HTMLElement>('.approval')) {
+    const { agent, app, repo } = root.dataset;
+    const state = { duration: 'locked', timed: '1 hour', who: 'session', repo: 'this' };
+    const summary = root.querySelector<HTMLElement>('[data-summary]')!;
+    const timedButton = root.querySelector<HTMLElement>('[data-timed]')!;
+
+    const render = () => {
+      for (const group of root.querySelectorAll<HTMLElement>('[data-group]')) {
+        const value = state[group.dataset.group as keyof typeof state];
+        for (const b of group.querySelectorAll<HTMLElement>('[data-value]')) {
+          b.classList.toggle('on', b.dataset.value === value);
+        }
+        group.querySelector('.timed')?.classList.toggle('on', group.dataset.group === 'duration' && state.duration === 'timed');
+      }
+      timedButton.textContent = state.timed;
+      for (const item of root.querySelectorAll<HTMLElement>('[data-pick]')) {
+        item.setAttribute('aria-checked', String(item.dataset.pick === state.timed));
+      }
+      const remembering = state.duration !== 'once';
+      root.querySelectorAll<HTMLElement>('[data-group="who"], [data-group="repo"]').forEach((g) => g.classList.toggle('dim', !remembering));
+      if (!remembering) {
+        summary.textContent = 'Only this request.';
+        return;
+      }
+      const who = state.who === 'session' ? `This ${agent} session` : `Anything in ${app}`;
+      const where = state.repo === 'this' ? `, only in ${repo}` : ', in any repo';
+      const when = state.duration === 'locked' ? 'until the keys lock' : `for ${state.timed}, or until the keys lock`;
+      summary.textContent = `${who}${where}, ${when}.`;
+    };
+
+    const toggle = (name: string, open?: boolean) => {
+      const pop = root.querySelector<HTMLElement>(`[data-popover="${name}"]`)!;
+      const show = open ?? pop.hidden;
+      if (show && name === 'chain') {
+        // Out to the right, level with the button: past the panel's edge if
+        // there's room, else just beside the button over the panel (like the
+        // real popover). Only below the button when neither fits.
+        const button = root.querySelector<HTMLElement>('[data-toggle="chain"]')!.getBoundingClientRect();
+        const panel = root.querySelector<HTMLElement>('.panel')!.getBoundingClientRect();
+        const edge = document.documentElement.clientWidth - 12;
+        const from = [panel.right, button.right].find((x) => edge - (x + 14) >= 320);
+        pop.classList.toggle('below', from === undefined);
+        pop.style.left = from === undefined ? '' : `${from - button.left + 14}px`;
+        pop.style.width = from === undefined ? '' : `${Math.min(380, edge - (from + 14))}px`;
+      }
+      pop.hidden = !show;
+      root.querySelector(`[data-toggle="${name}"]`)?.setAttribute('aria-expanded', String(show));
+    };
+
+    root.addEventListener('click', (e) => {
+      const t = (e.target as HTMLElement).closest<HTMLElement>('button');
+      if (!t || !root.contains(t)) {
+        toggle('menu', false);
+        return;
+      }
+      if (t.dataset.toggle) {
+        if (t.dataset.toggle === 'menu') toggle('chain', false);
+        toggle(t.dataset.toggle);
+        return;
+      }
+      if (t.dataset.pick) {
+        state.timed = t.dataset.pick;
+        state.duration = 'timed';
+        toggle('menu', false);
+      } else if (t.dataset.value) {
+        const group = t.closest<HTMLElement>('[data-group]')!.dataset.group as keyof typeof state;
+        state[group] = t.dataset.value;
+      }
+      render();
+    });
+    document.addEventListener('click', (e) => {
+      if (!root.contains(e.target as Node)) toggle('menu', false);
+    });
+
+    render();
+  }
+</script>
+
+<style>
+  /* macOS dark-mode system colours, as the panel's tints. */
+  .approval {
+    --blue: 10, 132, 255; --gray: 152, 152, 157; --purple: 191, 90, 242; --green: 48, 209, 88; --orange: 255, 159, 10;
+    position: relative; width: min(100%, 560px);
+  }
+  .panel {
+    margin: 0; position: relative; overflow: visible;
+    background: #26282d; border: 1px solid #3a3d44; border-radius: 12px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    font-family: var(--sans); font-size: 13px; line-height: 1.4; color: #e8eaee;
+  }
+  .body { padding: 20px 20px 18px; }
+  .m { color: #9aa1ad; }
+  b { font-weight: 600; }
+  .medium { font-weight: 500; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+
+  .p-head { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; }
+  .app-icon {
+    position: relative; flex: none; width: 44px; height: 44px; border-radius: 10px;
+    background: linear-gradient(#4b4e54, #2b2d31); border: 1px solid #5a5d63; display: grid; place-items: center;
+  }
+  .term-glyph {
+    width: 34px; height: 26px; border-radius: 4px; background: #0b0c0e; color: #e8eaee;
+    font-family: var(--mono); font-size: 10px; font-weight: 700; display: flex; align-items: flex-start; padding: 3px 4px;
+  }
+  .badge {
+    position: absolute; right: -4px; bottom: -4px; width: 18px; height: 18px; border-radius: 50%;
+    background: rgb(var(--blue)); color: #fff; border: 2px solid #26282d; display: grid; place-items: center;
+  }
+  .p-who { font-size: 16px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; }
+  .p-who b { font-weight: 600; }
+  .p-who .m { font-size: 13px; }
+  .ai { display: inline-flex; gap: 3px; align-items: center; color: rgb(var(--orange)); font-size: 11.5px; font-weight: 500; white-space: nowrap; align-self: center; }
+  .p-what { font-size: 13px; }
+
+  .p-fields { display: grid; grid-template-columns: 58px 1fr; gap: 7px 10px; margin: 0; align-items: center; }
+  .p-fields dt { color: #9aa1ad; text-align: right; font-size: 11.5px; }
+  .p-fields dd { margin: 0; min-width: 0; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* `Pill`: a capsule tinted 13%, edged 25%. */
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; max-width: 100%; white-space: nowrap;
+    padding: 2px 8px; border-radius: 999px; font-size: 12.5px;
+    --t: var(--gray);
+    background: rgba(var(--t), 0.13); box-shadow: inset 0 0 0 0.5px rgba(var(--t), 0.25);
+  }
+  .pill.blue { --t: var(--blue); }
+  .pill.purple { --t: var(--purple); }
+  .pill.green { --t: var(--green); }
+  .pill.orange { --t: var(--orange); }
+  .pill .tint { color: rgb(var(--t)); }
+  .pill.mono { font-family: var(--mono); font-size: 11.5px; }
+  .link { color: #9aa1ad; font-size: 12.5px; }
+  .link:hover, .link[aria-expanded='true'] { color: #e8eaee; }
+  .chev-r { font-weight: 600; margin-left: 2px; }
+
+  .choices {
+    padding: 14px 20px; background: rgba(255, 255, 255, 0.035); border-top: 1px solid #3a3d44;
+  }
+  .p-section {
+    margin: 0 0 8px; font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: #9aa1ad;
+  }
+  .seg { display: inline-flex; gap: 1px; padding: 2px; border-radius: 7px; background: rgba(255, 255, 255, 0.07); font-size: 12px; transition: opacity 0.15s; }
+  .seg button, .timed { padding: 2px 10px; border-radius: 5px; color: #c9cdd4; }
+  .seg button:hover { color: #fff; }
+  .seg .on, .timed.on { background: #5a5e66; color: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
+  .seg.dim { opacity: 0.45; pointer-events: none; }
+  .timed { position: relative; display: inline-flex; gap: 4px; align-items: center; }
+  .timed button, .timed button.on { padding: 0; border-radius: 0; background: none; box-shadow: none; }
+  .timed .chevron { font-size: 10px; line-height: 1; padding: 0 1px; }
+  .p-summary { margin: 8px 0 0 68px; font-size: 11.5px; color: #9aa1ad; min-height: 1.4em; }
+
+  .p-actions { display: flex; align-items: center; gap: 12px; border-top: 1px solid #3a3d44; padding: 12px 20px; }
+  .btn { padding: 3px 14px; border-radius: 6px; background: #3f4249; font-size: 13px; margin-right: auto; }
+  .p-touch { display: flex; flex-direction: column; align-items: flex-end; }
+  .p-touch small { color: #9aa1ad; font-size: 11px; }
+  .fp { display: grid; }
+  /* A dimmed glyph that lights up in a circle growing from its centre, holds,
+     then fades back, like a finger being read. */
+  .fp .base { opacity: 0.35; }
+  .fp .scan {
+    transform-box: view-box; transform-origin: 50% 50%;
+    animation: tid-grow 2.8s cubic-bezier(0.3, 0, 0.2, 1) infinite;
+  }
+  .fp .lit { animation: tid-fade 2.8s ease-in-out infinite; }
+  @keyframes tid-grow {
+    0% { transform: scale(0); }
+    45%, 100% { transform: scale(1); }
+  }
+  @keyframes tid-fade {
+    0%, 70% { opacity: 1; }
+    100% { opacity: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .fp .scan, .fp .lit { animation: none; }
+  }
+
+  /* The duration menu: a macOS-style pull-down under the middle segment. */
+  .menu {
+    position: absolute; top: calc(100% + 6px); left: -6px; z-index: 3; min-width: 110px;
+    display: flex; flex-direction: column; padding: 5px;
+    background: rgba(48, 50, 56, 0.98); border: 1px solid #4a4e56; border-radius: 8px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  }
+  .menu[hidden] { display: none; }
+  .menu button { text-align: left; padding: 3px 10px 3px 22px; border-radius: 4px; position: relative; color: #e8eaee; }
+  .menu button:hover { background: rgb(var(--blue)); color: #fff; }
+  .menu button[aria-checked='true']::before { content: '✓'; position: absolute; left: 7px; }
+
+  /* The process chain popover: attached to the trailing edge of the
+     "N processes" button (arrowEdge: .trailing), floating over the panel. */
+  .anchor { position: relative; display: inline-block; }
+  .popover {
+    position: absolute; z-index: 4; top: 50%; left: calc(100% + 14px); transform: translateY(-50%);
+    width: 380px; background: #2d2f34; border: 1px solid #4a4d54; border-radius: 10px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  }
+  .popover[hidden] { display: none; }
+  .popover::before {
+    content: ''; position: absolute; left: -7px; top: 50%; width: 12px; height: 12px;
+    background: #2d2f34; border-left: 1px solid #4a4d54; border-bottom: 1px solid #4a4d54;
+    transform: translateY(-50%) rotate(45deg);
+  }
+  .pop-head { font-weight: 600; font-size: 13px; padding: 10px 14px 8px; border-bottom: 1px solid #3d4046; }
+  .count { font-size: 10.5px; padding: 1px 6px; border-radius: 99px; background: #44474e; margin-left: 4px; }
+  .popover ul { list-style: none; margin: 0; padding: 0; }
+  .popover li { display: flex; align-items: center; gap: 10px; padding: 6px 14px; }
+  .popover li + li { border-top: 1px solid #36393f; }
+  .pmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .pline { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pline code { font-family: var(--mono); font-size: 11px; }
+  .small { font-size: 11px; display: flex; gap: 8px; align-items: center; }
+  .signer { display: inline-flex; gap: 3px; align-items: center; font-size: 10.5px; color: #9aa1ad; }
+  .signer.trusted { color: rgb(var(--green)); }
+  .chev { color: #5d626b; font-size: 14px; }
+  .picon {
+    flex: none; width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center;
+    font-family: var(--mono); font-size: 8px; font-weight: 700; letter-spacing: -0.02em;
+  }
+  .picon.exec { background: #111; color: #4fd16a; border: 1px solid #444; }
+  .picon.terminal { background: linear-gradient(#3a3d42, #1d1f22); color: #e8eaee; border: 1px solid #555; font-size: 10px; }
+
+  /* No room beside the button: open below it, arrow pointing up. */
+  .popover.below { top: calc(100% + 12px); left: -90px; transform: none; width: min(380px, calc(100vw - 2rem)); }
+  .popover.below::before { left: 120px; top: -7px; transform: rotate(135deg); }
+  @media (max-width: 600px) {
+    .body { padding: 16px 14px 14px; }
+    .choices, .p-actions { padding-left: 14px; padding-right: 14px; }
+    .p-summary { margin-left: 0; }
+  }
+</style>
