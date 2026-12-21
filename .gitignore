@@ -5,3 +5,14 @@ node_modules/
 website/dist/
 website/.astro/
 website/.wrangler/
+
+# Local tooling and secrets (gcp-kms fork)
+.codegraph/
+tools/pqssh/pqssh
+# Google credentials: service-account keys, OAuth client files, ADC
+*service-account*.json
+client_secret_*.json
+application_default_credentials.json
+*.token
+.env
+.env.*
