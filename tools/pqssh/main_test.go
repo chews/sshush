@@ -58,7 +58,16 @@ func TestMLDSA65SignInThroughAgent(t *testing.T) {
 	defer ln.Close()
 	var log bytes.Buffer
 	ready := make(chan string, 1)
-	go serve(ln, authorized, writerFunc(func(p []byte) (int, error) {
+	hostKeyFile := filepath.Join(dir, "host_key")
+	hostKey, err := loadHostKey(hostKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := loadHostKey(hostKeyFile)
+	if err != nil || !bytes.Equal(again.PublicKey().Marshal(), hostKey.PublicKey().Marshal()) {
+		t.Fatalf("host key not kept: %v", err)
+	}
+	go serve(ln, authorized, hostKey, writerFunc(func(p []byte) (int, error) {
 		if s := string(p); strings.HasPrefix(s, "host key ") {
 			ready <- strings.Fields(s)[2]
 		}

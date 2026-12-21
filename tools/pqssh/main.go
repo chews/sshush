@@ -4,7 +4,7 @@
 // the SSH agent in $SSH_AUTH_SOCK.
 //
 //	pqssh keys                                      list the agent's keys (authorized_keys lines)
-//	pqssh serve [-listen 127.0.0.1:2222] -authorized FILE
+//	pqssh serve [-listen 127.0.0.1:2222] [-host-key FILE] -authorized FILE
 //	pqssh [-p PORT] [-i KEY.pub] [-host-key-fp SHA256:…] USER@HOST [COMMAND]
 //
 // The test server runs no commands: it answers with the key that signed in.
@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,7 +44,12 @@ func run(args []string, out io.Writer) error {
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		listen := fs.String("listen", "127.0.0.1:2222", "address to listen on")
 		authorized := fs.String("authorized", "", "authorized_keys file")
+		hostKeyFile := fs.String("host-key", "", "host key file, made on first use (default: a new key each start)")
 		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		hostKey, err := loadHostKey(*hostKeyFile)
+		if err != nil {
 			return err
 		}
 		if *authorized == "" {
@@ -54,7 +60,7 @@ func run(args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "listening on %s\n", ln.Addr())
-		return serve(ln, *authorized, out)
+		return serve(ln, *authorized, hostKey, out)
 	}
 	fs := flag.NewFlagSet("pqssh", flag.ContinueOnError)
 	port := fs.Int("p", 22, "port")
@@ -154,15 +160,7 @@ func connect(user, addr, identity, hostFP, command string, out io.Writer) error 
 
 // serve accepts connections until the listener closes. Each session gets
 // one line naming the key it signed in with; nothing is executed.
-func serve(ln net.Listener, authorizedFile string, log io.Writer) error {
-	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	hostKey, err := ssh.NewSignerFromKey(hostPriv)
-	if err != nil {
-		return err
-	}
+func serve(ln net.Listener, authorizedFile string, hostKey ssh.Signer, log io.Writer) error {
 	fmt.Fprintf(log, "host key %s (pass it to the client as -host-key-fp)\n", ssh.FingerprintSHA256(hostKey.PublicKey()))
 	config := &ssh.ServerConfig{
 		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -193,6 +191,32 @@ func serve(ln net.Listener, authorizedFile string, log io.Writer) error {
 		}
 		go handle(conn, config, log)
 	}
+}
+
+// loadHostKey reads an Ed25519 host key from path, writing a new one there
+// first if it doesn't exist. An empty path gives a new key every time.
+func loadHostKey(path string) (ssh.Signer, error) {
+	if path != "" {
+		if pem, err := os.ReadFile(path); err == nil {
+			return ssh.ParsePrivateKey(pem)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	if path != "" {
+		block, err := ssh.MarshalPrivateKey(priv, "pqssh host key")
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return ssh.NewSignerFromKey(priv)
 }
 
 func handle(conn net.Conn, config *ssh.ServerConfig, log io.Writer) {
