@@ -104,6 +104,11 @@ pqssh -p 2222 -i /tmp/pq.pub -host-key-fp SHA256:… $USER@127.0.0.1 hello
 
 The test server runs nothing; it answers with the key that signed in.
 
+For a real OpenSSH client with ML-DSA, `tools/build-pq-openssh.sh` builds Red
+Hat's OpenSSH branch (pure ML-DSA, the same draft) on macOS into
+`~/.local/opt/pq-openssh`; use its `bin/pq-ssh` with `SSH_AUTH_SOCK` set to
+SSHush's agent.
+
 Google sign-in needs an OAuth client of type **Desktop app** (APIs & Services →
 Credentials in the Google Cloud console). Build with it:
 
