@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"crypto/mldsa"
+	"io"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,7 +69,7 @@ func TestMLDSA65SignInThroughAgent(t *testing.T) {
 	if err != nil || !bytes.Equal(again.PublicKey().Marshal(), hostKey.PublicKey().Marshal()) {
 		t.Fatalf("host key not kept: %v", err)
 	}
-	go serve(ln, authorized, hostKey, writerFunc(func(p []byte) (int, error) {
+	go serve(ln, authorized, hostKey, false, writerFunc(func(p []byte) (int, error) {
 		if s := string(p); strings.HasPrefix(s, "host key ") {
 			ready <- strings.Fields(s)[2]
 		}
@@ -86,7 +88,44 @@ func TestMLDSA65SignInThroughAgent(t *testing.T) {
 	if err := run([]string{"-p", port, "-host-key-fp", "SHA256:wrong", "me@" + host}, &out); err == nil {
 		t.Fatal("wrong host key accepted")
 	}
-	_ = ssh.KeyAlgoMLDSA65
+
+	// Shell mode: the command runs as this user, with and without a terminal.
+	me, _ := user.Current()
+	sln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sln.Close()
+	go serve(sln, authorized, hostKey, true, io.Discard)
+	shost, sport, _ := net.SplitHostPort(sln.Addr().String())
+	out.Reset()
+	if err := run([]string{"-p", sport, "-host-key-fp", hostFP, me.Username + "@" + shost, "echo pq-$((1+1))"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "pq-2\n" {
+		t.Fatalf("shell output: %q", out.String())
+	}
+	if err := run([]string{"-p", sport, "-host-key-fp", hostFP, "someone-else@" + shost, "true"}, &out); err == nil {
+		t.Fatal("another user name was let in")
+	}
+	ag, _ := agentClient()
+	client, err := ssh.Dial("tcp", sln.Addr().String(), &ssh.ClientConfig{
+		User:            me.Username,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeysCallback(ag.Signers)},
+		HostKeyCallback: ssh.FixedHostKey(hostKey.PublicKey()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	sess, _ := client.NewSession()
+	if err := sess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	tty, err := sess.Output("tty; echo $TERM")
+	if err != nil || !strings.Contains(string(tty), "/dev/") || !strings.Contains(string(tty), "xterm") {
+		t.Fatalf("pty session: %q %v", tty, err)
+	}
 }
 
 type writerFunc func([]byte) (int, error)

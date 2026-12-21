@@ -4,10 +4,13 @@
 // the SSH agent in $SSH_AUTH_SOCK.
 //
 //	pqssh keys                                      list the agent's keys (authorized_keys lines)
-//	pqssh serve [-listen 127.0.0.1:2222] [-host-key FILE] -authorized FILE
+//	pqssh serve [-listen 127.0.0.1:2222] [-host-key FILE] [-shell] -authorized FILE
 //	pqssh [-p PORT] [-i KEY.pub] [-host-key-fp SHA256:…] USER@HOST [COMMAND]
 //
 // The test server runs no commands: it answers with the key that signed in.
+// With -shell it is a small sshd instead: after the key's login, the
+// session gets the command, or a login shell, as the server's own user, on a
+// pseudo-terminal when the client asks for one. Only that user name may log in.
 // The client checks the server's host key against -host-key-fp, which the
 // test server prints when it starts.
 package main
@@ -23,8 +26,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
 	"strings"
 
+	"github.com/creack/pty"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
@@ -45,6 +52,7 @@ func run(args []string, out io.Writer) error {
 		listen := fs.String("listen", "127.0.0.1:2222", "address to listen on")
 		authorized := fs.String("authorized", "", "authorized_keys file")
 		hostKeyFile := fs.String("host-key", "", "host key file, made on first use (default: a new key each start)")
+		shell := fs.Bool("shell", false, "run the session's command or a login shell as this user")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -60,7 +68,7 @@ func run(args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "listening on %s\n", ln.Addr())
-		return serve(ln, *authorized, hostKey, out)
+		return serve(ln, *authorized, hostKey, *shell, out)
 	}
 	fs := flag.NewFlagSet("pqssh", flag.ContinueOnError)
 	port := fs.Int("p", 22, "port")
@@ -159,11 +167,18 @@ func connect(user, addr, identity, hostFP, command string, out io.Writer) error 
 }
 
 // serve accepts connections until the listener closes. Each session gets
-// one line naming the key it signed in with; nothing is executed.
-func serve(ln net.Listener, authorizedFile string, hostKey ssh.Signer, log io.Writer) error {
+// one line naming the key it signed in with, or with shell, a real session.
+func serve(ln net.Listener, authorizedFile string, hostKey ssh.Signer, shell bool, log io.Writer) error {
 	fmt.Fprintf(log, "host key %s (pass it to the client as -host-key-fp)\n", ssh.FingerprintSHA256(hostKey.PublicKey()))
+	me, err := user.Current()
+	if err != nil {
+		return err
+	}
 	config := &ssh.ServerConfig{
 		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if shell && meta.User() != me.Username {
+				return nil, fmt.Errorf("only %s can log in here", me.Username)
+			}
 			data, err := os.ReadFile(authorizedFile)
 			if err != nil {
 				return nil, err
@@ -189,7 +204,7 @@ func serve(ln net.Listener, authorizedFile string, hostKey ssh.Signer, log io.Wr
 		if err != nil {
 			return err
 		}
-		go handle(conn, config, log)
+		go handle(conn, config, shell, log)
 	}
 }
 
@@ -219,7 +234,7 @@ func loadHostKey(path string) (ssh.Signer, error) {
 	return ssh.NewSignerFromKey(priv)
 }
 
-func handle(conn net.Conn, config *ssh.ServerConfig, log io.Writer) {
+func handle(conn net.Conn, config *ssh.ServerConfig, shell bool, log io.Writer) {
 	defer conn.Close()
 	sc, chans, reqs, err := ssh.NewServerConn(conn, config)
 	if err != nil {
@@ -238,19 +253,113 @@ func handle(conn net.Conn, config *ssh.ServerConfig, log io.Writer) {
 		if err != nil {
 			continue
 		}
-		go func() {
-			defer ch.Close()
-			for req := range chReqs {
-				switch req.Type {
-				case "exec", "shell":
-					req.Reply(true, nil)
-					fmt.Fprintf(ch, "pqssh test server: %s (nothing was run)\n", who)
-					ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-					return
-				default:
-					req.Reply(false, nil)
+		go session(ch, chReqs, shell, who)
+	}
+}
+
+// session answers one session channel until its program ends.
+func session(ch ssh.Channel, reqs <-chan *ssh.Request, shell bool, who string) {
+	defer ch.Close()
+	var term string
+	var size *pty.Winsize
+	var tty *os.File
+	done := make(chan uint32, 1)
+	for {
+		var req *ssh.Request
+		select {
+		case req = <-reqs:
+			if req == nil {
+				return
+			}
+		case status := <-done:
+			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+			return
+		}
+		switch req.Type {
+		case "pty-req":
+			var p struct {
+				Term             string
+				Cols, Rows, W, H uint32
+				Modes            string
+			}
+			ok := ssh.Unmarshal(req.Payload, &p) == nil
+			if ok {
+				term, size = p.Term, &pty.Winsize{Cols: uint16(p.Cols), Rows: uint16(p.Rows)}
+			}
+			req.Reply(ok, nil)
+		case "window-change":
+			var w struct{ Cols, Rows, W, H uint32 }
+			if ssh.Unmarshal(req.Payload, &w) == nil && tty != nil {
+				pty.Setsize(tty, &pty.Winsize{Cols: uint16(w.Cols), Rows: uint16(w.Rows)})
+			}
+		case "exec", "shell":
+			if !shell {
+				req.Reply(true, nil)
+				fmt.Fprintf(ch, "pqssh test server: %s (nothing was run)\n", who)
+				done <- 0
+				continue
+			}
+			var command struct{ Command string }
+			if req.Type == "exec" && ssh.Unmarshal(req.Payload, &command) != nil {
+				req.Reply(false, nil)
+				return
+			}
+			cmd := loginCommand(command.Command, term)
+			var err error
+			if size != nil {
+				if tty, err = pty.StartWithSize(cmd, size); err == nil {
+					go io.Copy(tty, ch)
+					go func() {
+						io.Copy(ch, tty) // ends when the program closes the terminal
+						cmd.Wait()
+						done <- exitStatus(cmd)
+					}()
+				}
+			} else {
+				cmd.Stdout, cmd.Stderr = ch, ch.Stderr()
+				var stdin io.WriteCloser
+				if stdin, err = cmd.StdinPipe(); err == nil {
+					if err = cmd.Start(); err == nil {
+						// Not through cmd.Stdin: Wait would then wait for the client's EOF.
+						go func() { io.Copy(stdin, ch); stdin.Close() }()
+						go func() { cmd.Wait(); done <- exitStatus(cmd) }()
+					}
 				}
 			}
-		}()
+			req.Reply(err == nil, nil)
+			if err != nil {
+				fmt.Fprintf(ch.Stderr(), "pqssh: %v\n", err)
+				return
+			}
+		default:
+			req.Reply(false, nil)
+		}
 	}
+}
+
+// loginCommand runs command through the user's shell, or starts a login
+// shell when there is none, in the home directory, as sshd does.
+func loginCommand(command, term string) *exec.Cmd {
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	cmd := exec.Command(shell, "-c", command)
+	if command == "" {
+		cmd = exec.Command(shell)
+		cmd.Args[0] = "-" + filepath.Base(shell) // a login shell
+	}
+	cmd.Dir, _ = os.UserHomeDir()
+	cmd.Env = os.Environ()
+	if term != "" {
+		cmd.Env = append(cmd.Env, "TERM="+term)
+	}
+	return cmd
+}
+
+func exitStatus(cmd *exec.Cmd) uint32 {
+	if code := cmd.ProcessState.ExitCode(); code >= 0 {
+		return uint32(code)
+	}
+	return 255
 }
