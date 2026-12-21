@@ -502,6 +502,11 @@ pub fn key_rings(cred: &Credential, project: &str, location: &str) -> Result<Vec
     Ok(items.iter().filter_map(|r| r["name"].as_str()?.rsplit('/').next().map(String::from)).collect())
 }
 
+/// How long a destroyed key version stays restorable before Cloud KMS
+/// erases it: Google's minimum, so a key deleted on purpose can be removed
+/// for good (versions, key, key ring) a day later. Fixed at key creation.
+const DESTROY_SCHEDULED_DURATION: &str = "86400s";
+
 /// A Cloud KMS resource id: 1–63 of letters, digits, '_' and '-'.
 fn valid_resource_id(id: &str) -> bool {
     (1..=63).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -556,6 +561,7 @@ pub fn create_key(
         json!({
             "purpose": "ASYMMETRIC_SIGN",
             "versionTemplate": { "algorithm": algorithm, "protectionLevel": if hsm { "HSM" } else { "SOFTWARE" } },
+            "destroyScheduledDuration": DESTROY_SCHEDULED_DURATION,
             "labels": { "created-by": "sshush" },
         }),
     )?;

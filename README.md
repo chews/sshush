@@ -86,7 +86,9 @@ Cloud KMS API if needed, pick a location and key ring, then software or HSM.
   Service Usage APIs turned on, or listing projects fails.
 - Keys cost money: about $0.06 a month (software P-256) or $1–2.50 a month (HSM P-256; ML-DSA: see Cloud KMS pricing),
   plus a small charge per 10,000 signatures. Deleting a key in SSHush leaves it
-  in Cloud KMS; destroy it in the Google Cloud console.
+  in Cloud KMS; destroy it in the Google Cloud console. SSHush creates keys
+  with a 24-hour destruction period (Google's minimum; the default is 30 days):
+  a destroyed version can be restored for a day, then deleted for good.
 - KMS keys aren't moved by *Move to Another Mac*: create a new one there.
 
 Google sign-in needs an OAuth client of type **Desktop app** (APIs & Services →
