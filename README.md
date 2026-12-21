@@ -91,6 +91,19 @@ Cloud KMS API if needed, pick a location and key ring, then software or HSM.
   a destroyed version can be restored for a day, then deleted for good.
 - KMS keys aren't moved by *Move to Another Mac*: create a new one there.
 
+To try an ML-DSA-65 key before your `ssh` supports it, use `tools/pqssh`: a
+small client and test server built on Go's `golang.org/x/crypto/ssh`, which
+speaks `ssh-mldsa-65`. Build it with Go 1.27+ (`cd tools/pqssh && go build`), then:
+
+```bash
+export SSH_AUTH_SOCK=~/.sshush/agent.sock
+pqssh keys | grep ssh-mldsa-65 > /tmp/pq.pub         # the agent's ML-DSA keys
+pqssh serve -authorized /tmp/pq.pub &                # test server on 127.0.0.1:2222; prints its host key
+pqssh -p 2222 -i /tmp/pq.pub -host-key-fp SHA256:… $USER@127.0.0.1 hello
+```
+
+The test server runs nothing; it answers with the key that signed in.
+
 Google sign-in needs an OAuth client of type **Desktop app** (APIs & Services →
 Credentials in the Google Cloud console). Build with it:
 
