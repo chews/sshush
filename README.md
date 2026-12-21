@@ -76,6 +76,9 @@ Cloud KMS API if needed, pick a location and key ring, then software or HSM.
 - The account needs Cloud KMS Admin on the key ring to create keys, and Cloud
   KMS Signer/Verifier to sign. Creating a project or linking billing needs the
   matching project and billing roles.
+- Google bills API calls to the project of the OAuth client (or of the service
+  account). That project needs the Cloud Resource Manager, Cloud Billing and
+  Service Usage APIs turned on, or listing projects fails.
 - Keys cost money: about $0.06 a month (software) or $1–2.50 a month (HSM),
   plus a small charge per 10,000 signatures. Deleting a key in SSHush leaves it
   in Cloud KMS; destroy it in the Google Cloud console.
