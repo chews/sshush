@@ -107,7 +107,9 @@ The test server runs nothing; it answers with the key that signed in.
 For a real OpenSSH client with ML-DSA, `tools/build-pq-openssh.sh` builds Red
 Hat's OpenSSH branch (pure ML-DSA, the same draft) on macOS into
 `~/.local/opt/pq-openssh`; use its `bin/pq-ssh` with `SSH_AUTH_SOCK` set to
-SSHush's agent.
+SSHush's agent, and `bin/scp` / `bin/sftp` with `-S …/bin/pq-ssh`. For a
+server, `tools/build-pq-openssh-linux.sh` builds the same branch with `sshd`
+(and its own OpenSSL 3.6) into `/opt/pq-openssh` on Debian or Ubuntu.
 
 Google sign-in needs an OAuth client of type **Desktop app** (APIs & Services →
 Credentials in the Google Cloud console). Build with it:
