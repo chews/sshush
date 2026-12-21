@@ -8,7 +8,8 @@ or git command) is asking, and you decide what gets remembered.
 - Works with plain `ssh`, `git` over SSH, and SSH commit signing. Git hosts need
   nothing new, just the usual public key.
 - Ed25519 keys (import yours, or 1Password's), hardware-bound Secure Enclave
-  keys that can never leave the Mac, and YubiKey PIV keys.
+  keys that can never leave the Mac, YubiKey PIV keys, and Google Cloud KMS
+  keys (software or HSM) that never leave Google.
 - Only changes what you tell it to: one `Include` line in `~/.ssh/config` and
   one `[include]` in `~/.gitconfig`, each pointing at a file SSHush generates
   for this Mac. Both lines are safe in dotfiles shared with other Macs, and
@@ -61,6 +62,38 @@ with it:
 SSHUSH_SIGN_IDENTITY="My Code Signing Cert" scripts/build-app.sh --install
 ```
 
+## Google Cloud KMS keys
+
+**Create a New Key… → Google Cloud KMS** makes a P-256 signing key in your
+Google Cloud project, with software or HSM (FIPS 140-2 Level 3) protection.
+The private key never leaves Cloud KMS; each signature is one
+`asymmetricSign` call. SSHush walks you through it: sign in to Google (or pick
+a service-account key file), pick or create a project, turn on billing and the
+Cloud KMS API if needed, pick a location and key ring, then software or HSM.
+
+- The Google sign-in is sealed to the Secure Enclave like a YubiKey PIN, and
+  opened with Touch ID once until the keys lock. No `gcloud` is needed.
+- The account needs Cloud KMS Admin on the key ring to create keys, and Cloud
+  KMS Signer/Verifier to sign. Creating a project or linking billing needs the
+  matching project and billing roles.
+- Keys cost money: about $0.06 a month (software) or $1–2.50 a month (HSM),
+  plus a small charge per 10,000 signatures. Deleting a key in SSHush leaves it
+  in Cloud KMS; destroy it in the Google Cloud console.
+- KMS keys aren't moved by *Move to Another Mac*: create a new one there.
+
+Google sign-in needs an OAuth client of type **Desktop app** (APIs & Services →
+Credentials in the Google Cloud console). Build with it:
+
+```bash
+SSHUSH_GCP_CLIENT_ID=….apps.googleusercontent.com SSHUSH_GCP_CLIENT_SECRET=… scripts/build-app.sh
+```
+
+Google documents a desktop client's secret as not confidential. Without a
+client, only service-account key files work. While the client's consent screen
+is in *Testing*, only its test users can sign in and Google expires the
+sign-in after 7 days (use **Sign In to Google Again…** on the key, or publish
+the consent screen).
+
 ## Changing settings from the command line (or an AI agent)
 
 `~/.sshush/settings.json` lists every key's name and policy (which servers
@@ -97,7 +130,7 @@ the file. Point your agent at it: "read ~/.sshush/SETTINGS.md".
 
 | Path | What |
 |---|---|
-| `core/` | Rust core: agent protocol, policy engine, key store (Cargo) |
+| `core/` | Rust core: agent protocol, policy engine, key store, YubiKey PIV and Google Cloud KMS backends (Cargo) |
 | `app/` | Swift menu bar app (SwiftPM), links the core via FFI |
 | `scripts/` | Build and manual test scripts |
 | `website/` | Marketing site for [sshu.sh](https://sshu.sh) (Astro, pnpm workspace). A static Cloudflare Worker (`sshush-website`); Workers Builds deploys it on every push to `main` that touches `website/` |

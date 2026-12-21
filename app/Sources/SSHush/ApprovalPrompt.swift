@@ -991,6 +991,7 @@ struct KeyPill: View {
         case nil: ("key.horizontal.fill", .blue, "Encrypted to this Mac")
         case HardwareKeyKind.secureEnclave: ("lock.laptopcomputer", .green, "In this Mac's Secure Enclave")
         case HardwareKeyKind.piv: ("key.radiowaves.forward", .orange, "On \(device ?? "a YubiKey")")
+        case HardwareKeyKind.gcpKms: ("cloud.fill", .indigo, "In \(device ?? "Google Cloud KMS")")
         default: ("cpu", .teal, "On \(device ?? "a hardware key")")
         }
         Pill(icon: icon, tint: tint, help: "\(kind)\n\(fingerprint)") {

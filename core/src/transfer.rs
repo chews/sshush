@@ -23,7 +23,7 @@ use ssh_key::{HashAlg, PrivateKey, PublicKey};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::hardware::{Factor, HardwareKey, KeyBackend};
+use crate::hardware::{Factor, HardwareKey, HardwareKind, KeyBackend};
 use crate::hybrid::{DeviceIdentity, DevicePublicKey};
 use crate::policy::KeyPolicy;
 use crate::store::{ExportRecord, Store, StoreError};
@@ -45,6 +45,8 @@ pub enum TransferError {
     Decrypt,
     #[error("this isn't an SSHush transfer file")]
     NotATransfer,
+    #[error("“{0}” is a Google Cloud KMS key and can't be moved; create a new KMS key on the other Mac")]
+    NotMovable(String),
     #[error("{0}")]
     Store(#[from] StoreError),
 }
@@ -166,6 +168,10 @@ pub fn export(
                 let pem = key.to_openssh(ssh_key::LineEnding::LF).map_err(StoreError::from)?;
                 exported.push(id.clone());
                 EntryKind::Software { private_key: pem.to_string() }
+            }
+            // Cloud KMS keys aren't moved: make a new one on the other Mac.
+            KeyBackend::Hardware(hw) if hw.kind == HardwareKind::GcpKms => {
+                return Err(TransferError::NotMovable(meta.name.clone()));
             }
             // A device you plug in (YubiKey) travels with you: send the reference.
             KeyBackend::Hardware(hw) if hw.kind.removable() => EntryKind::Piv { hardware: portable_piv(hw) },

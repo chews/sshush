@@ -840,8 +840,9 @@ impl Agent {
         let public = PublicKey::from_openssh(&key.public_key).map_err(|e| e.to_string())?;
         if hw.secret_rejected {
             return Err(format!(
-                "{} refused the saved PIN; enter it again in SSHush (Keys → “{}”)",
+                "{} refused the saved {}; enter it again in SSHush (Keys → “{}”)",
                 hw.kind.label(),
+                hw.kind.secret_label(),
                 key.meta.name
             ));
         }
@@ -914,7 +915,7 @@ impl Agent {
                 if let Err(e) = self.store.mark_secret_rejected(&key.meta.id) {
                     debug(&format!("couldn't mark the PIN rejected: {e}"));
                 }
-                format!("{device} refused the saved PIN ({why}); enter it again in SSHush")
+                format!("{device} refused the saved {} ({why}); enter it again in SSHush", hw.kind.secret_label())
             }
             HardwareError::Failed(why) => format!("{} couldn't sign: {why}", hw.kind.label()),
         })?;

@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::agent::{Agent, AgentConfig};
 use crate::hardware::{HardwareError, HardwareKey, HardwareKind, HardwareSignRequest};
+use crate::gcp;
 use crate::piv;
 use crate::transfer;
 use crate::hybrid::{DeviceDecapsulator, DevicePublicKey, SharedSecrets};
@@ -150,6 +151,10 @@ impl Platform for FfiPlatform {
         if request.key.kind == HardwareKind::Piv {
             return piv::sign_request(request);
         }
+        // Cloud KMS too: the Google credential stays in the core.
+        if request.key.kind == HardwareKind::GcpKms {
+            return gcp::sign_request(request);
+        }
         let json = serde_json::to_string(request).map_err(|e| HardwareError::Failed(e.to_string()))?;
         let json = CString::new(json).map_err(|e| HardwareError::Failed(e.to_string()))?;
         let out = (self.0.hardware_sign)(self.0.ctx, json.as_ptr());
@@ -194,6 +199,10 @@ impl Platform for FfiPlatform {
     fn hardware_available(&self, key: &HardwareKey) -> bool {
         if key.kind == HardwareKind::Piv {
             return piv::available(key);
+        }
+        // Reachability shows when signing; listing keys must stay quick.
+        if key.kind == HardwareKind::GcpKms {
+            return true;
         }
         let Ok(json) = CString::new(serde_json::to_string(key).unwrap_or_default()) else { return false };
         (self.0.hardware_available)(self.0.ctx, json.as_ptr())
@@ -622,6 +631,183 @@ pub unsafe extern "C" fn sshush_agent_add_piv_key(agent: *const SshushAgent, req
     }
 }
 
+#[derive(serde::Deserialize)]
+struct GcpRequest {
+    op: String,
+    /// A credential from `sign_in` / `credential_file` (Google's JSON, as a string).
+    #[serde(default)]
+    credential: Option<String>,
+    /// For `credential_file`: the file's contents.
+    #[serde(default)]
+    json: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    /// "billingAccounts/…"
+    #[serde(default)]
+    billing_account: Option<String>,
+}
+
+impl Drop for GcpRequest {
+    fn drop(&mut self) {
+        for s in [&mut self.credential, &mut self.json].into_iter().flatten() {
+            zeroize::Zeroize::zeroize(s);
+        }
+    }
+}
+
+fn gcp_op(req: &GcpRequest) -> Result<serde_json::Value, gcp::GcpError> {
+    use serde_json::json;
+    let field = |v: &Option<String>, what: &str| {
+        v.clone().filter(|s| !s.is_empty()).ok_or_else(|| gcp::GcpError::Other(format!("{what} is required")))
+    };
+    let credential = || gcp::Credential::parse(&field(&req.credential, "credential")?);
+    fn value<T: Serialize>(v: Result<T, gcp::GcpError>) -> Result<serde_json::Value, gcp::GcpError> {
+        v.map(|v| serde_json::to_value(v).unwrap_or_default())
+    }
+    match req.op.as_str() {
+        "sign_in" => {
+            let (cred, account) = gcp::sign_in(open_url, std::time::Duration::from_secs(300))?;
+            Ok(json!({ "credential": cred.to_json(), "account": account }))
+        }
+        "credential_file" => {
+            let cred = gcp::Credential::parse(&field(&req.json, "the file")?)?;
+            gcp::access_token(&cred)?; // proves it works before anything is created with it
+            Ok(json!({ "credential": cred.to_json(), "account": cred.account() }))
+        }
+        "projects" => value(gcp::projects(&credential()?)),
+        "billing_accounts" => value(gcp::billing_accounts(&credential()?)),
+        "create_project" => {
+            let id = field(&req.project, "project")?;
+            let name = req.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
+            value(gcp::create_project(&credential()?, &id, &name))
+        }
+        // Billing (linked first when an account is given), then the KMS API.
+        "prepare_project" => {
+            let cred = credential()?;
+            let project = field(&req.project, "project")?;
+            let mut billing = gcp::billing_enabled(&cred, &project)?;
+            if !billing && let Some(account) = req.billing_account.as_deref().filter(|a| !a.is_empty()) {
+                gcp::link_billing(&cred, &project, account)?;
+                billing = true;
+            }
+            if billing {
+                gcp::enable_kms(&cred, &project)?;
+            }
+            Ok(json!({ "billing_enabled": billing }))
+        }
+        "locations" => value(gcp::locations(&credential()?, &field(&req.project, "project")?)),
+        "key_rings" => {
+            value(gcp::key_rings(&credential()?, &field(&req.project, "project")?, &field(&req.location, "location")?))
+        }
+        other => Err(gcp::GcpError::Other(format!("unknown operation {other:?}"))),
+    }
+}
+
+/// Show the Google sign-in page in the default browser.
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open").arg(url).status().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    eprintln!("Open this URL to sign in to Google: {url}");
+    Ok(())
+}
+
+/// The Google Cloud steps of "New key → Google Cloud KMS", one per call (they
+/// block on the network; call them off the main thread). `request_json`:
+/// `{"op": …}` with:
+/// - `sign_in`: browser sign-in (up to 5 min) → `{"credential", "account"}`
+/// - `credential_file` `json`: a service-account key (or user credential) file → same
+/// - `projects` `credential` → `[{"id","name"}]`
+/// - `billing_accounts` `credential` → `[{"name","display_name"}]`
+/// - `create_project` `credential, project, name` → `{"id","name"}`
+/// - `prepare_project` `credential, project, billing_account?` → `{"billing_enabled"}`;
+///   links the billing account if the project has none, then turns on Cloud KMS
+/// - `locations` `credential, project` → `["us-central1", …]`
+/// - `key_rings` `credential, project, location` → `["ring", …]`
+///
+/// `{"ok": …}` or `{"error": "…"}`.
+///
+/// # Safety
+/// `request_json` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_gcp(request_json: *const c_char) -> *mut c_char {
+    let Some(json) = (unsafe { str_arg(request_json) }) else { return err("request is required") };
+    let req: GcpRequest = match serde_json::from_str(json) {
+        Ok(r) => r,
+        Err(e) => return err(format!("invalid request: {e}")),
+    };
+    match gcp_op(&req) {
+        Ok(v) => ok(v),
+        Err(e) => err(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AddKmsKey {
+    name: String,
+    credential: String,
+    project: String,
+    location: String,
+    key_ring: String,
+    /// "software" (default) or "hsm".
+    #[serde(default)]
+    protection: Option<String>,
+}
+
+impl Drop for AddKmsKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.credential);
+    }
+}
+
+/// Create a P-256 key in Cloud KMS (the key ring too, if new) and add it,
+/// with the credential sealed to the device key. `request_json`:
+/// `{"name","credential","project","location","key_ring","protection":"software"|"hsm"}`.
+/// Blocks on the network. `{"ok": KeyInfo}`; the app then has the key sign
+/// its settings (`sshush_agent_approve_settings`).
+///
+/// # Safety
+/// `agent` must be a live handle; `request_json` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sshush_agent_add_kms_key(agent: *const SshushAgent, request_json: *const c_char) -> *mut c_char {
+    let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
+    let Some(json) = (unsafe { str_arg(request_json) }) else { return err("request is required") };
+    let req: AddKmsKey = match serde_json::from_str(json) {
+        Ok(r) => r,
+        Err(e) => return err(format!("invalid request: {e}")),
+    };
+    let hsm = match req.protection.as_deref() {
+        None | Some("software") => false,
+        Some("hsm") => true,
+        Some(other) => return err(format!("protection must be \"software\" or \"hsm\", not {other:?}")),
+    };
+    let result = (|| -> Result<crate::store::KeyInfo, String> {
+        let cred = gcp::Credential::parse(&req.credential).map_err(|e| e.to_string())?;
+        let key_id = gcp::key_id_for(&req.name);
+        let (version, point) =
+            gcp::create_key(&cred, &req.project, &req.location, &req.key_ring, &key_id, hsm).map_err(|e| e.to_string())?;
+        let comment = format!("{key_id} (SSHush, Google Cloud KMS{})", if hsm { " HSM" } else { "" });
+        let secret = zeroize::Zeroizing::new(cred.to_json());
+        a.agent
+            .store()
+            .add_hardware(&req.name, &comment, "ecdsa-sha2-nistp256", &point, gcp::hardware_key(&version, hsm), Some(&secret))
+            .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(info) => {
+            a.sync_ssh_config();
+            ok(info)
+        }
+        Err(e) => err(e),
+    }
+}
+
 /// Stop saving a YubiKey key's PIN: the sealed copy is deleted, and the
 /// PIN is asked once per session from now on. `{"ok": KeyInfo}`
 ///
@@ -631,6 +817,9 @@ pub unsafe extern "C" fn sshush_agent_add_piv_key(agent: *const SshushAgent, req
 pub unsafe extern "C" fn sshush_agent_forget_hardware_secret(agent: *const SshushAgent, key_id: *const c_char) -> *mut c_char {
     let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
     let Some(id) = (unsafe { str_arg(key_id) }) else { return err("key id is required") };
+    if a.agent.store().meta(id).ok().and_then(|m| m.hardware).is_some_and(|hw| hw.kind != HardwareKind::Piv) {
+        return err("only YubiKey keys can stop saving their PIN");
+    }
     a.agent.forget_secret(id);
     match a.agent.store().forget_hardware_secret(id) {
         Ok(info) => ok(info),
@@ -657,18 +846,42 @@ pub unsafe extern "C" fn sshush_agent_set_hardware_secret(
         Ok(m) => m,
         Err(e) => return err(e),
     };
-    let Some(hw) = meta.hardware.filter(|hw| hw.kind == HardwareKind::Piv) else {
-        return err("only YubiKey keys have a PIN");
+    let Some(hw) = meta.hardware else { return err("only YubiKey and Google Cloud KMS keys have a saved secret") };
+    let secret = match hw.kind {
+        HardwareKind::Piv => {
+            let (serial, slot) = match piv::parse_handle(&hw.handle) {
+                Ok(h) => h,
+                Err(e) => return err(e),
+            };
+            if let Err(e) = piv::check(serial, slot, Some(secret)) {
+                return err(e);
+            }
+            zeroize::Zeroizing::new(secret.to_string())
+        }
+        // A new Google sign-in: it must reach this very key.
+        HardwareKind::GcpKms => {
+            let checked = (|| {
+                let cred = gcp::Credential::parse(secret)?;
+                let point = gcp::public_key(&cred, &hw.handle)?;
+                Ok::<_, gcp::GcpError>((cred, point))
+            })();
+            let (cred, point) = match checked {
+                Ok(c) => c,
+                Err(e) => return err(e),
+            };
+            let same = crate::hardware::public_key_from_device("ecdsa-sha2-nistp256", &point, "")
+                .ok()
+                .zip(a.agent.store().public_key(id).ok())
+                .is_some_and(|(new, old)| new.key_data() == old.key_data());
+            if !same {
+                return err("that Google account reaches a different key");
+            }
+            zeroize::Zeroizing::new(cred.to_json())
+        }
+        _ => return err("only YubiKey and Google Cloud KMS keys have a saved secret"),
     };
-    let (serial, slot) = match piv::parse_handle(&hw.handle) {
-        Ok(h) => h,
-        Err(e) => return err(e),
-    };
-    if let Err(e) = piv::check(serial, slot, Some(secret)) {
-        return err(e);
-    }
     a.agent.forget_secret(id);
-    match a.agent.store().set_hardware_secret(id, secret) {
+    match a.agent.store().set_hardware_secret(id, &secret) {
         Ok(info) => ok(info),
         Err(e) => err(e),
     }

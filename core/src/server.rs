@@ -36,11 +36,28 @@ const IO_TIMEOUT: Duration = Duration::from_secs(120);
 /// the peer sends).
 fn peer_credentials(stream: &UnixStream) -> io::Result<(Peer, u32)> {
     let fd = stream.as_raw_fd();
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // Linux has no getpeereid; SO_PEERCRED gives the same uid (sshush-dev, tests).
+    #[cfg(target_os = "linux")]
+    let uid = {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len)
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        cred.uid
+    };
+    #[cfg(not(target_os = "linux"))]
+    let uid = {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        uid
+    };
     #[cfg(target_os = "macos")]
     let peer = {
         let mut pid: libc::pid_t = 0;

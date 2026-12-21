@@ -126,6 +126,7 @@ pub fn kind(key: &KeyInfo) -> String {
         KeyBackend::Hardware(hw) => match hw.kind {
             HardwareKind::SecureEnclave => "this Mac's Secure Enclave",
             HardwareKind::Piv => "YubiKey",
+            HardwareKind::GcpKms => "Google Cloud KMS",
             HardwareKind::SoftwareTest | HardwareKind::SoftwareTestToken => "test device",
         },
     };

@@ -355,9 +355,14 @@ struct KeyDetail: View {
                 LabeledContent("Type", value: key.algorithm)
                 LabeledContent("Stored", value: storage)
                 if key.hardware?.secretRejected == true {
-                    Label("The YubiKey refused the saved PIN, so SSHush has stopped using this key. Enter the PIN again to continue.",
+                    Label(key.hardware?.kind == HardwareKeyKind.gcpKms
+                          ? "Google refused the saved sign-in, so SSHush has stopped using this key. Sign in again to continue."
+                          : "The YubiKey refused the saved PIN, so SSHush has stopped using this key. Enter the PIN again to continue.",
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
+                }
+                if key.hardware?.kind == HardwareKeyKind.gcpKms {
+                    Button("Sign In to Google Again…") { model.signInToGoogleAgain(key) }
                 }
                 if let hw = key.hardware, hw.kind == HardwareKeyKind.piv,
                    hw.sealed || hw.interaction.perUnlock.contains("pin") {
@@ -501,7 +506,9 @@ struct KeyDetail: View {
 
             Section {
                 HStack {
-                    Button("Move to Another Mac…") { moving = true }
+                    if key.hardware?.kind != HardwareKeyKind.gcpKms {
+                        Button("Move to Another Mac…") { moving = true }
+                    }
                     if key.exportable {
                         Button("Export as File…") { model.export(key) }
                     }
@@ -509,7 +516,9 @@ struct KeyDetail: View {
                     Button("Delete Key…", role: .destructive) { model.delete(key) }
                 }
                 if !key.exportable {
-                    Text(key.hardware?.kind == HardwareKeyKind.piv
+                    Text(key.hardware?.kind == HardwareKeyKind.gcpKms
+                         ? "This key lives in Google Cloud KMS and can never leave it, so it can't be exported. It stays in your Google Cloud project if this Mac is lost; to use it elsewhere, create a new KMS key there. Deleting it here leaves it in Cloud KMS: destroy it in the Google Cloud console when you no longer need it."
+                         : key.hardware?.kind == HardwareKeyKind.piv
                          ? "This key lives on \(key.hardware?.device ?? "your YubiKey") and can never leave it, so it can't be exported or backed up, only replaced. Add a second key to important servers in case the YubiKey is lost."
                          : "This key was made inside \(key.hardware?.device ?? "a hardware device") and can never leave it, so it can't be exported or backed up, only replaced. Add a second key to important servers in case this Mac is lost or erased.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -582,6 +591,12 @@ struct KeyDetail: View {
             else if hw.interaction.perUnlock.contains("pin") { parts.append("PIN asked once until the keys lock.") }
             if hw.interaction.perSignature.contains("touch") { parts.append("Touch the YubiKey for every signature.") }
             return parts.joined(separator: " ")
+        }
+        if hw.kind == HardwareKeyKind.gcpKms {
+            // handle: projects/P/locations/L/keyRings/R/cryptoKeys/K/cryptoKeyVersions/N
+            let parts = hw.handle.split(separator: "/")
+            let place = parts.count >= 8 ? " (\(parts[1]), \(parts[3]), key ring \(parts[5]))" : ""
+            return "In \(hw.device ?? "Google Cloud KMS")\(place), can't be exported. Google sign-in saved; Touch ID once until the keys lock."
         }
         let device = hw.kind == HardwareKeyKind.secureEnclave ? "In this Mac's Secure Enclave" : "On \(hw.device ?? "a hardware device")"
         let touch = hw.interaction.perSignature.contains("user_presence")

@@ -504,7 +504,7 @@ fn tlv(mut data: &[u8], tag: u8) -> Option<&[u8]> {
 }
 
 /// DER `SEQUENCE { INTEGER r, INTEGER s }` → `r ‖ s`, each `n` bytes.
-fn der_to_raw(der: &[u8], n: usize) -> Result<Vec<u8>, PivError> {
+pub(crate) fn der_to_raw(der: &[u8], n: usize) -> Result<Vec<u8>, PivError> {
     let bad = || PivError::Protocol("malformed ECDSA signature".into());
     let seq = tlv(der, 0x30).ok_or_else(bad)?;
     let r = tlv(seq, 0x02).ok_or_else(bad)?;

@@ -16,7 +16,9 @@ struct MoveKeysSheet: View {
         _selected = ViewState(wrappedValue: preselected)
     }
 
-    private var chosen: [KeyInfo] { model.keys.filter { selected.contains($0.id) } }
+    /// Cloud KMS keys stay in Cloud KMS; the other Mac creates its own.
+    private var movable: [KeyInfo] { model.keys.filter { $0.hardware?.kind != HardwareKeyKind.gcpKms } }
+    private var chosen: [KeyInfo] { movable.filter { selected.contains($0.id) } }
     private var ready: Bool { !chosen.isEmpty && !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !working }
 
     var body: some View {
@@ -32,10 +34,10 @@ struct MoveKeysSheet: View {
             HStack {
                 Text("Keys").font(.headline)
                 Spacer()
-                Button("All") { selected = Set(model.keys.map(\.id)) }.buttonStyle(.link)
+                Button("All") { selected = Set(movable.map(\.id)) }.buttonStyle(.link)
                 Button("None") { selected = [] }.buttonStyle(.link)
             }
-            List(model.keys) { key in
+            List(movable) { key in
                 Toggle(isOn: Binding(
                     get: { selected.contains(key.id) },
                     set: { if $0 { selected.insert(key.id) } else { selected.remove(key.id) } })) {

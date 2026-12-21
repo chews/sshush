@@ -20,6 +20,9 @@ enum HardwareKeyKind {
     /// YubiKey PIV. Signed by the core itself over PC/SC; never reaches
     /// `HardwareKeys.sign`.
     static let piv = "piv"
+    /// Google Cloud KMS (software or HSM). Signed by the core itself over
+    /// HTTPS; never reaches `HardwareKeys.sign`. Set up in GoogleCloudKeys.swift.
+    static let gcpKms = "gcp_kms"
 }
 
 enum HardwareKeyError: LocalizedError {

@@ -556,8 +556,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Asks for a name and a kind (portable Ed25519 or hardware-bound
-    /// Secure Enclave P-256), creates the key, returns its id.
+    /// Asks for a name and a kind (portable Ed25519, hardware-bound Secure
+    /// Enclave P-256, or Google Cloud KMS P-256), creates the key, returns its id.
     func generateKey() -> String? {
         guard let agent, let choice = Prompts.newKey() else { return nil }
         let host = ProcessInfo.processInfo.hostName.replacingOccurrences(of: ".local", with: "")
@@ -573,6 +573,10 @@ final class AppModel: ObservableObject {
                     algorithm: EnclaveSigningKey.algorithm, publicKey: publicKey, hardware: ref)
                 // The new key signs its settings, so SSHush will use it.
                 approveSettings([info.id], reason: "finish setting up “\(info.name)”")
+            case .googleCloud:
+                guard let id = addGoogleCloudKey(name: choice.name) else { return nil }
+                refresh()
+                return id
             }
             refresh()
             return info.id
@@ -775,6 +779,8 @@ final class AppModel: ObservableObject {
             title: "Delete “\(key.name)”?",
             message: key.hardware?.kind == HardwareKeyKind.piv
                 ? "SSHush will stop using it and forget the saved PIN. The key itself stays on your YubiKey."
+                : key.hardware?.kind == HardwareKeyKind.gcpKms
+                ? "SSHush will stop using it and forget the saved Google sign-in. The key itself stays in Cloud KMS (and keeps its small monthly cost): destroy it in the Google Cloud console if you no longer need it."
                 : key.isHardware
                 ? "The key lives only in this Mac's Secure Enclave, so it will be destroyed for good. Servers that use it will need a new key."
                 : "SSHush's encrypted copy will be removed. This can't be undone unless you have another copy of the key.",

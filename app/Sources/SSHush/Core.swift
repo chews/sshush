@@ -645,6 +645,24 @@ final class CoreAgent {
         try result(sshush_agent_forget_hardware_secret(handle, keyId))
     }
 
+    /// Create a key in Google Cloud KMS and add it (core/src/gcp.rs). Blocks
+    /// on the network: call it off the main thread.
+    func addKmsKey(name: String, credential: String, project: String, location: String,
+                   keyRing: String, hsm: Bool) throws -> KeyInfo {
+        struct Request: Encodable {
+            var name: String
+            var credential: String
+            var project: String
+            var location: String
+            var keyRing: String
+            var protection: String
+        }
+        let req = Request(name: name, credential: credential, project: project, location: location,
+                          keyRing: keyRing, protection: hsm ? "hsm" : "software")
+        let json = String(decoding: try encoder.encode(req), as: UTF8.self)
+        return try result(sshush_agent_add_kms_key(handle, json))
+    }
+
     /// Register a hardware key the app just created (see `HardwareKeys`).
     func addHardwareKey(name: String, comment: String, algorithm: String, publicKey: Data,
                         hardware: HardwareKeyRef) throws -> KeyInfo {
@@ -713,5 +731,72 @@ final class CoreAgent {
         devicePublicKey.withUnsafeBytes { pk in
             try? result(sshush_device_recipient(pk.bindMemory(to: UInt8.self).baseAddress, pk.count), String.self)
         }
+    }
+}
+
+// MARK: - Google Cloud KMS setup
+
+/// The Google Cloud steps of a new Cloud KMS key (`sshush_gcp`, core/src/gcp.rs).
+/// Each blocks on the network: call them off the main thread.
+enum GoogleCloud {
+    /// A credential (Google's JSON, opaque here) and the account it signs in as.
+    struct Login: Decodable {
+        var credential: String
+        var account: String?
+    }
+
+    struct Project: Decodable {
+        var id: String
+        var name: String
+    }
+
+    struct BillingAccount: Decodable {
+        /// "billingAccounts/…"
+        var name: String
+        var displayName: String
+    }
+
+    private struct Prepared: Decodable { var billingEnabled: Bool }
+
+    private static func call<T: Decodable>(_ op: String, _ fields: [String: String] = [:]) throws -> T {
+        var body = fields
+        body["op"] = op
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
+        return try result(sshush_gcp(json))
+    }
+
+    /// Google sign-in in the browser (waits up to 5 minutes).
+    static func signIn() throws -> Login { try call("sign_in") }
+
+    /// A service-account key file's contents.
+    static func login(file json: String) throws -> Login { try call("credential_file", ["json": json]) }
+
+    static func projects(_ credential: String) throws -> [Project] {
+        try call("projects", ["credential": credential])
+    }
+
+    static func billingAccounts(_ credential: String) throws -> [BillingAccount] {
+        try call("billing_accounts", ["credential": credential])
+    }
+
+    static func createProject(_ credential: String, id: String, name: String) throws -> Project {
+        try call("create_project", ["credential": credential, "project": id, "name": name])
+    }
+
+    /// Links `billingAccount` if the project has no billing, then turns on
+    /// Cloud KMS. False: the project still has no billing.
+    static func prepare(_ credential: String, project: String, billingAccount: String? = nil) throws -> Bool {
+        var fields = ["credential": credential, "project": project]
+        if let billingAccount { fields["billing_account"] = billingAccount }
+        let prepared: Prepared = try call("prepare_project", fields)
+        return prepared.billingEnabled
+    }
+
+    static func locations(_ credential: String, project: String) throws -> [String] {
+        try call("locations", ["credential": credential, "project": project])
+    }
+
+    static func keyRings(_ credential: String, project: String, location: String) throws -> [String] {
+        try call("key_rings", ["credential": credential, "project": project, "location": location])
     }
 }

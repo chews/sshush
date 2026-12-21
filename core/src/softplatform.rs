@@ -187,6 +187,10 @@ impl Platform for SoftPlatform {
             // A real YubiKey (sshush-dev with one plugged in).
             return crate::piv::sign_request(req);
         }
+        if req.key.kind == HardwareKind::GcpKms {
+            // Real Cloud KMS (sshush-dev with a Google credential).
+            return crate::gcp::sign_request(req);
+        }
         if !matches!(req.key.kind, HardwareKind::SoftwareTest | HardwareKind::SoftwareTestToken) {
             return Err(HardwareError::Unavailable(format!("{} isn't on this platform", req.key.kind.label())));
         }
@@ -229,6 +233,9 @@ impl Platform for SoftPlatform {
     fn hardware_available(&self, key: &HardwareKey) -> bool {
         if key.kind == HardwareKind::Piv {
             return crate::piv::available(key);
+        }
+        if key.kind == HardwareKind::GcpKms {
+            return true;
         }
         // A sealed key's handle isn't known until it's unlocked, so only
         // the device's presence can be checked.

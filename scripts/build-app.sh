@@ -12,6 +12,10 @@
 #                         e.g. a self-signed certificate from Keychain Access.
 #                         A stable identity keeps macOS permission grants
 #                         across rebuilds; ad-hoc builds look new every time.
+#   SSHUSH_GCP_CLIENT_ID, SSHUSH_GCP_CLIENT_SECRET
+#                         Google OAuth "Desktop app" client, built into the
+#                         core for Google sign-in (Cloud KMS keys). Without it,
+#                         Cloud KMS keys need a service-account key file.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -23,7 +27,7 @@ for arg in "$@"; do
   case "$arg" in
     --debug) config=debug ;;
     --install) install=true ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg (try --help)" >&2; exit 1 ;;
   esac
 done

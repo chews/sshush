@@ -12,7 +12,13 @@
 //! sshush-dev --dir /tmp/kw list
 //! sshush-dev --dir /tmp/kw piv-list
 //! sshush-dev --dir /tmp/kw add-piv NAME SERIAL SLOT [--pin PIN]   (or SSHUSH_PIN=…)
+//! sshush-dev --dir /tmp/kw gcp-projects --credentials FILE
+//! sshush-dev --dir /tmp/kw add-kms NAME --credentials FILE --project P --location L --key-ring R [--hsm]
 //! ```
+//!
+//! `--credentials` is a Google credential file (`gcloud auth application-default
+//! login` writes one, or a service-account key). `add-kms` creates a real key in
+//! Cloud KMS; the credential is sealed to the *development* device key.
 //!
 //! `piv-list` / `add-piv` use a real YubiKey (PIV keys made with `ykman` or
 //! `yubikey-agent`). The PIN is sealed to the *development* device key.
@@ -49,7 +55,7 @@ fn set_policy(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | create-hardware NAME [--every-signature] | set-policy KEY_ID JSON | settings-approve DIGEST | settings-reject | list | piv-list | add-piv NAME SERIAL SLOT [--pin PIN] | serve [--approve session|once|deny|ask]>"
+        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | create-hardware NAME [--every-signature] | set-policy KEY_ID JSON | settings-approve DIGEST | settings-reject | list | piv-list | add-piv NAME SERIAL SLOT [--pin PIN] | gcp-projects --credentials FILE | add-kms NAME --credentials FILE --project P --location L --key-ring R [--hsm] | serve [--approve session|once|deny|ask]>"
     );
     std::process::exit(2)
 }
@@ -68,6 +74,15 @@ fn main() {
     let pin = take_opt("--pin").or_else(|| std::env::var("SSHUSH_PIN").ok().filter(|p| !p.is_empty()));
 
     let device_pub = take_opt("--device-pub");
+    let credentials = take_opt("--credentials");
+    let (project, location, key_ring) = (take_opt("--project"), take_opt("--location"), take_opt("--key-ring"));
+    let hsm = match args.iter().position(|a| a == "--hsm") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
     let every_signature = match args.iter().position(|a| a == "--every-signature") {
         Some(i) => {
             args.remove(i);
@@ -165,6 +180,44 @@ fn main() {
                 Ok(info) => println!("{}", serde_json::to_string_pretty(&info).unwrap()),
                 Err(e) => {
                     eprintln!("add-piv failed: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
+        Some(cmd @ ("gcp-projects" | "add-kms")) => {
+            use sshush_core::gcp;
+            let result = (|| -> Result<String, String> {
+                let file = credentials.as_deref().ok_or("--credentials FILE is required")?;
+                let cred = gcp::Credential::parse(&std::fs::read_to_string(file).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+                if cmd == "gcp-projects" {
+                    let projects = gcp::projects(&cred).map_err(|e| e.to_string())?;
+                    return Ok(serde_json::to_string_pretty(&projects).unwrap());
+                }
+                let name = args.get(1).ok_or("add-kms NAME")?;
+                let (Some(project), Some(location), Some(ring)) = (&project, &location, &key_ring) else {
+                    return Err("--project, --location and --key-ring are required".into());
+                };
+                if !gcp::billing_enabled(&cred, project).map_err(|e| e.to_string())? {
+                    return Err(format!("project {project} has no billing account; Cloud KMS needs one"));
+                }
+                gcp::enable_kms(&cred, project).map_err(|e| e.to_string())?;
+                let key_id = gcp::key_id_for(name);
+                let (version, point) =
+                    gcp::create_key(&cred, project, location, ring, &key_id, hsm).map_err(|e| e.to_string())?;
+                let comment = format!("{key_id} (sshush-dev, Google Cloud KMS{})", if hsm { " HSM" } else { "" });
+                let secret = cred.to_json();
+                let info = store
+                    .add_hardware(name, &comment, "ecdsa-sha2-nistp256", &point, gcp::hardware_key(&version, hsm), Some(&secret))
+                    .map_err(|e| e.to_string())?;
+                let platform = Arc::new(SoftPlatform::new(device, ApproveMode::AllowForSession).with_hardware_dir(hardware_dir));
+                let info = approve_settings(&dir, platform, &info.meta.id)?;
+                Ok(serde_json::to_string_pretty(&info).unwrap())
+            })();
+            match result {
+                Ok(out) => println!("{out}"),
+                Err(e) => {
+                    eprintln!("{cmd} failed: {e}");
                     std::process::exit(1)
                 }
             }

@@ -34,6 +34,10 @@ pub enum HardwareKind {
     /// the slot's PIN, if it needs one, is the sealed secret. Handled by the
     /// core itself over PC/SC, not by the app.
     Piv,
+    /// A Google Cloud KMS key version (software or HSM protection; see
+    /// `gcp.rs`). The handle is the version's resource name; the Google
+    /// credential is the sealed secret. Handled by the core itself over HTTPS.
+    GcpKms,
     // Next: `Fido2` (`sk-*` keys; handle = credential id + application).
     /// A software stand-in used by tests and `sshush-dev` (see
     /// `softplatform.rs`). Never created by the app.
@@ -50,11 +54,20 @@ impl HardwareKind {
         matches!(self, HardwareKind::Piv | HardwareKind::SoftwareTestToken)
     }
 
+    /// What the sealed secret is, for "… refused the saved …" messages.
+    pub fn secret_label(self) -> &'static str {
+        match self {
+            HardwareKind::GcpKms => "Google sign-in",
+            _ => "PIN",
+        }
+    }
+
     /// For the UI and logs.
     pub fn label(self) -> &'static str {
         match self {
             HardwareKind::SecureEnclave => "this Mac's Secure Enclave",
             HardwareKind::Piv => "a YubiKey",
+            HardwareKind::GcpKms => "Google Cloud KMS",
             HardwareKind::SoftwareTest => "a test device",
             HardwareKind::SoftwareTestToken => "a test token",
         }
