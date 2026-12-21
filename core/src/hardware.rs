@@ -18,7 +18,7 @@
 //! in the agent or policy is backend-specific.
 
 use serde::{Deserialize, Serialize};
-use ssh_key::public::{EcdsaPublicKey, Ed25519PublicKey, KeyData};
+use ssh_key::public::{EcdsaPublicKey, Ed25519PublicKey, KeyData, MlDsaPublicKey};
 use ssh_key::{Algorithm, EcdsaCurve, PublicKey, Signature};
 use thiserror::Error;
 
@@ -200,7 +200,8 @@ pub enum EncodeError {
 
 /// Build an SSH public key from the device's native public key encoding:
 /// a SEC1 point for ECDSA (65 bytes uncompressed for P-256, what CryptoKit's
-/// `x963Representation` gives), 32 bytes for Ed25519.
+/// `x963Representation` gives), 32 bytes for Ed25519, the FIPS 204 encoding
+/// for ML-DSA (draft-sfluhrer-ssh-mldsa: `ssh-mldsa-65`, 1952 bytes).
 pub fn public_key_from_device(algorithm: &str, raw: &[u8], comment: &str) -> Result<PublicKey, EncodeError> {
     let data = match algorithm {
         "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => {
@@ -213,6 +214,13 @@ pub fn public_key_from_device(algorithm: &str, raw: &[u8], comment: &str) -> Res
         "ssh-ed25519" => {
             let bytes: [u8; 32] = raw.try_into().map_err(|_| EncodeError::Malformed("Ed25519 key must be 32 bytes".into()))?;
             KeyData::Ed25519(Ed25519PublicKey(bytes))
+        }
+        "ssh-mldsa-44" | "ssh-mldsa-65" | "ssh-mldsa-87" => {
+            let pk = MlDsaPublicKey::new(raw).map_err(|e| EncodeError::Malformed(e.to_string()))?;
+            if pk.algorithm().as_str() != algorithm {
+                return Err(EncodeError::Malformed(format!("key is {}, not {algorithm}", pk.algorithm())));
+            }
+            KeyData::MlDsa(pk)
         }
         other => return Err(EncodeError::Unsupported(other.into())),
     };
@@ -247,6 +255,7 @@ fn mpint(out: &mut Vec<u8>, be: &[u8]) {
 /// - ECDSA: `r ‖ s`, each big-endian and zero-padded to the field size
 ///   (CryptoKit's `rawRepresentation`, PIV after DER decoding).
 /// - Ed25519: the 64-byte signature.
+/// - ML-DSA: the FIPS 204 signature (3309 bytes for ML-DSA-65), pure, empty context.
 pub fn signature_from_device(public: &PublicKey, raw: &[u8]) -> Result<Signature, EncodeError> {
     let malformed = |e: ssh_key::Error| EncodeError::Malformed(e.to_string());
     match public.algorithm() {
@@ -265,6 +274,7 @@ pub fn signature_from_device(public: &PublicKey, raw: &[u8]) -> Result<Signature
             Signature::new(Algorithm::Ecdsa { curve }, blob).map_err(malformed)
         }
         Algorithm::Ed25519 => Signature::new(Algorithm::Ed25519, raw.to_vec()).map_err(malformed),
+        alg @ (Algorithm::MlDsa44 | Algorithm::MlDsa65 | Algorithm::MlDsa87) => Signature::new(alg, raw.to_vec()).map_err(malformed),
         other => Err(EncodeError::Unsupported(other.to_string())),
     }
 }
@@ -344,6 +354,24 @@ mod tests {
             assert_eq!(ssh_sig.as_bytes(), reference.as_bytes());
             assert!(Verifier::verify(&pk, b"other", &ssh_sig).is_err());
         }
+    }
+
+    #[test]
+    fn mldsa65_from_device() {
+        use ssh_key::private::MlDsaKeypair;
+        let keypair = MlDsaKeypair::random(&mut rand_core::UnwrapErr(getrandom::SysRng), Algorithm::MlDsa65).unwrap();
+        let raw_pub = keypair.public().as_bytes().to_vec();
+        assert_eq!(raw_pub.len(), 1952);
+        let pk = public_key_from_device("ssh-mldsa-65", &raw_pub, "pq").unwrap();
+        assert!(pk.to_openssh().unwrap().starts_with("ssh-mldsa-65 "));
+        assert_eq!(signature_algorithm(&pk, 0), "ssh-mldsa-65");
+        let sig: Signature = signature::Signer::try_sign(&keypair, b"hi").unwrap();
+        let back = signature_from_device(&pk, sig.as_bytes()).unwrap();
+        assert_eq!(back.as_bytes().len(), 3309);
+        Verifier::verify(&pk, b"hi", &back).unwrap();
+        assert!(Verifier::verify(&pk, b"other", &back).is_err());
+        assert!(signature_from_device(&pk, &[0u8; 64]).is_err());
+        assert!(public_key_from_device("ssh-mldsa-87", &raw_pub, "").is_err());
     }
 
     #[test]

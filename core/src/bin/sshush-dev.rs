@@ -13,7 +13,7 @@
 //! sshush-dev --dir /tmp/kw piv-list
 //! sshush-dev --dir /tmp/kw add-piv NAME SERIAL SLOT [--pin PIN]   (or SSHUSH_PIN=…)
 //! sshush-dev --dir /tmp/kw gcp-projects --credentials FILE
-//! sshush-dev --dir /tmp/kw add-kms NAME --credentials FILE --project P --location L --key-ring R [--hsm]
+//! sshush-dev --dir /tmp/kw add-kms NAME --credentials FILE --project P --location L --key-ring R [--hsm] [--mldsa]
 //! ```
 //!
 //! `--credentials` is a Google credential file (`gcloud auth application-default
@@ -55,7 +55,7 @@ fn set_policy(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | create-hardware NAME [--every-signature] | set-policy KEY_ID JSON | settings-approve DIGEST | settings-reject | list | piv-list | add-piv NAME SERIAL SLOT [--pin PIN] | gcp-projects --credentials FILE | add-kms NAME --credentials FILE --project P --location L --key-ring R [--hsm] | serve [--approve session|once|deny|ask]>"
+        "usage: sshush-dev --dir DIR [--device-pub FILE] <import FILE [NAME] [--passphrase P] | create-hardware NAME [--every-signature] | set-policy KEY_ID JSON | settings-approve DIGEST | settings-reject | list | piv-list | add-piv NAME SERIAL SLOT [--pin PIN] | gcp-projects --credentials FILE | add-kms NAME --credentials FILE --project P --location L --key-ring R [--hsm] [--mldsa] | serve [--approve session|once|deny|ask]>"
     );
     std::process::exit(2)
 }
@@ -82,6 +82,13 @@ fn main() {
             true
         }
         None => false,
+    };
+    let kms_algorithm = match args.iter().position(|a| a == "--mldsa") {
+        Some(i) => {
+            args.remove(i);
+            "ssh-mldsa-65"
+        }
+        None => "ecdsa-sha2-nistp256",
     };
     let every_signature = match args.iter().position(|a| a == "--every-signature") {
         Some(i) => {
@@ -203,12 +210,12 @@ fn main() {
                 }
                 gcp::enable_kms(&cred, project).map_err(|e| e.to_string())?;
                 let key_id = gcp::key_id_for(name);
-                let (version, point) =
-                    gcp::create_key(&cred, project, location, ring, &key_id, hsm).map_err(|e| e.to_string())?;
+                let (version, public) = gcp::create_key(&cred, project, location, ring, &key_id, hsm, kms_algorithm)
+                    .map_err(|e| e.to_string())?;
                 let comment = format!("{key_id} (sshush-dev, Google Cloud KMS{})", if hsm { " HSM" } else { "" });
                 let secret = cred.to_json();
                 let info = store
-                    .add_hardware(name, &comment, "ecdsa-sha2-nistp256", &point, gcp::hardware_key(&version, hsm), Some(&secret))
+                    .add_hardware(name, &comment, kms_algorithm, &public, gcp::hardware_key(&version, hsm), Some(&secret))
                     .map_err(|e| e.to_string())?;
                 let platform = Arc::new(SoftPlatform::new(device, ApproveMode::AllowForSession).with_hardware_dir(hardware_dir));
                 let info = approve_settings(&dir, platform, &info.meta.id)?;

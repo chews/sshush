@@ -758,6 +758,9 @@ struct AddKmsKey {
     /// "software" (default) or "hsm".
     #[serde(default)]
     protection: Option<String>,
+    /// SSH key type: "ecdsa-sha2-nistp256" (default) or "ssh-mldsa-65".
+    #[serde(default)]
+    algorithm: Option<String>,
 }
 
 impl Drop for AddKmsKey {
@@ -766,9 +769,10 @@ impl Drop for AddKmsKey {
     }
 }
 
-/// Create a P-256 key in Cloud KMS (the key ring too, if new) and add it,
-/// with the credential sealed to the device key. `request_json`:
-/// `{"name","credential","project","location","key_ring","protection":"software"|"hsm"}`.
+/// Create a key in Cloud KMS (the key ring too, if new) and add it, with the
+/// credential sealed to the device key. `request_json`:
+/// `{"name","credential","project","location","key_ring","protection":"software"|"hsm",
+/// "algorithm":"ecdsa-sha2-nistp256"|"ssh-mldsa-65"}`.
 /// Blocks on the network. `{"ok": KeyInfo}`; the app then has the key sign
 /// its settings (`sshush_agent_approve_settings`).
 ///
@@ -789,14 +793,15 @@ pub unsafe extern "C" fn sshush_agent_add_kms_key(agent: *const SshushAgent, req
     };
     let result = (|| -> Result<crate::store::KeyInfo, String> {
         let cred = gcp::Credential::parse(&req.credential).map_err(|e| e.to_string())?;
+        let algorithm = req.algorithm.as_deref().unwrap_or("ecdsa-sha2-nistp256");
         let key_id = gcp::key_id_for(&req.name);
-        let (version, point) =
-            gcp::create_key(&cred, &req.project, &req.location, &req.key_ring, &key_id, hsm).map_err(|e| e.to_string())?;
+        let (version, public) = gcp::create_key(&cred, &req.project, &req.location, &req.key_ring, &key_id, hsm, algorithm)
+            .map_err(|e| e.to_string())?;
         let comment = format!("{key_id} (SSHush, Google Cloud KMS{})", if hsm { " HSM" } else { "" });
         let secret = zeroize::Zeroizing::new(cred.to_json());
         a.agent
             .store()
-            .add_hardware(&req.name, &comment, "ecdsa-sha2-nistp256", &point, gcp::hardware_key(&version, hsm), Some(&secret))
+            .add_hardware(&req.name, &comment, algorithm, &public, gcp::hardware_key(&version, hsm), Some(&secret))
             .map_err(|e| e.to_string())
     })();
     match result {
@@ -862,14 +867,14 @@ pub unsafe extern "C" fn sshush_agent_set_hardware_secret(
         HardwareKind::GcpKms => {
             let checked = (|| {
                 let cred = gcp::Credential::parse(secret)?;
-                let point = gcp::public_key(&cred, &hw.handle)?;
+                let point = gcp::public_key(&cred, &hw.handle, &meta.algorithm)?;
                 Ok::<_, gcp::GcpError>((cred, point))
             })();
             let (cred, point) = match checked {
                 Ok(c) => c,
                 Err(e) => return err(e),
             };
-            let same = crate::hardware::public_key_from_device("ecdsa-sha2-nistp256", &point, "")
+            let same = crate::hardware::public_key_from_device(&meta.algorithm, &point, "")
                 .ok()
                 .zip(a.agent.store().public_key(id).ok())
                 .is_some_and(|(new, old)| new.key_data() == old.key_data());

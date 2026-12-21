@@ -64,8 +64,13 @@ SSHUSH_SIGN_IDENTITY="My Code Signing Cert" scripts/build-app.sh --install
 
 ## Google Cloud KMS keys
 
-**Create a New Key… → Google Cloud KMS** makes a P-256 signing key in your
-Google Cloud project, with software or HSM (FIPS 140-2 Level 3) protection.
+**Create a New Key… → Google Cloud KMS** makes a signing key in your Google
+Cloud project: P-256 with software or HSM (FIPS 140-2 Level 3) protection, or
+post-quantum ML-DSA-65 (`ssh-mldsa-65`, draft-sfluhrer-ssh-mldsa) with
+software protection (Cloud KMS refused HSM for ML-DSA-65 in 2026-12). OpenSSH
+9.6's `ssh`, `ssh-add` and `ssh-keygen` don't know `ssh-mldsa-65` keys, and
+few servers accept them: use ML-DSA-65 with SSH software that implements the
+draft, and P-256 for everything else.
 The private key never leaves Cloud KMS; each signature is one
 `asymmetricSign` call. SSHush walks you through it: sign in to Google (or pick
 a service-account key file), pick or create a project, turn on billing and the
@@ -79,7 +84,7 @@ Cloud KMS API if needed, pick a location and key ring, then software or HSM.
 - Google bills API calls to the project of the OAuth client (or of the service
   account). That project needs the Cloud Resource Manager, Cloud Billing and
   Service Usage APIs turned on, or listing projects fails.
-- Keys cost money: about $0.06 a month (software) or $1–2.50 a month (HSM),
+- Keys cost money: about $0.06 a month (software P-256) or $1–2.50 a month (HSM P-256; ML-DSA: see Cloud KMS pricing),
   plus a small charge per 10,000 signatures. Deleting a key in SSHush leaves it
   in Cloud KMS; destroy it in the Google Cloud console.
 - KMS keys aren't moved by *Move to Another Mac*: create a new one there.

@@ -121,9 +121,10 @@ char *sshush_agent_add_piv_key(const SshushAgent *agent, const char *request_jso
 //   "locations" {"credential","project"} -> ["us-central1", ...]
 //   "key_rings" {"credential","project","location"} -> ["ring", ...]
 char *sshush_gcp(const char *request_json);
-// Create a P-256 key in Cloud KMS and add it; the credential is sealed to the
+// Create a key in Cloud KMS and add it; the credential is sealed to the
 // device key. request_json: {"name","credential","project","location",
-// "key_ring","protection":"software"|"hsm"}. Returns {"ok": KeyInfo}.
+// "key_ring","protection":"software"|"hsm","algorithm":"ecdsa-sha2-nistp256"
+// (default)|"ssh-mldsa-65"}. Returns {"ok": KeyInfo}.
 char *sshush_agent_add_kms_key(const SshushAgent *agent, const char *request_json);
 // Save a hardware key's secret: a YubiKey PIN (changed, or refused:
 // KeyInfo.hardware.secret_rejected; or start saving it for an "ask each session"

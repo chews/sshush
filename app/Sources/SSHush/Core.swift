@@ -647,8 +647,9 @@ final class CoreAgent {
 
     /// Create a key in Google Cloud KMS and add it (core/src/gcp.rs). Blocks
     /// on the network: call it off the main thread.
+    /// `algorithm`: "ecdsa-sha2-nistp256" or "ssh-mldsa-65".
     func addKmsKey(name: String, credential: String, project: String, location: String,
-                   keyRing: String, hsm: Bool) throws -> KeyInfo {
+                   keyRing: String, hsm: Bool, algorithm: String) throws -> KeyInfo {
         struct Request: Encodable {
             var name: String
             var credential: String
@@ -656,9 +657,10 @@ final class CoreAgent {
             var location: String
             var keyRing: String
             var protection: String
+            var algorithm: String
         }
         let req = Request(name: name, credential: credential, project: project, location: location,
-                          keyRing: keyRing, protection: hsm ? "hsm" : "software")
+                          keyRing: keyRing, protection: hsm ? "hsm" : "software", algorithm: algorithm)
         let json = String(decoding: try encoder.encode(req), as: UTF8.self)
         return try result(sshush_agent_add_kms_key(handle, json))
     }

@@ -51,16 +51,28 @@ extension AppModel {
                 return nil
             }
 
-            guard let pi = Prompts.choose(
-                title: "Protection level",
-                message: "Software: the key is kept by Cloud KMS in software. HSM: the key is made and used only inside Google's FIPS 140-2 Level 3 hardware security modules.",
-                options: ["Software (about $0.06 a month)", "HSM (about $1–2.50 a month)"], confirm: "Create Key")
+            guard let ti = Prompts.choose(
+                title: "Key type",
+                message: "ML-DSA-65 is post-quantum (FIPS 204, draft-sfluhrer-ssh-mldsa), but today's OpenSSH ssh and git can't use it, and few servers accept it. Cloud KMS keeps ML-DSA keys in software protection only. Pick P-256 for keys you need now.",
+                options: ["P-256 (works with ssh and git today)", "ML-DSA-65, post-quantum (few SSH clients and servers yet)"],
+                confirm: "Continue")
             else { return nil }
-            let hsm = pi == 1
+            let algorithm = ti == 1 ? "ssh-mldsa-65" : "ecdsa-sha2-nistp256"
+
+            // shortcut: Cloud KMS refused HSM for ML-DSA-65 when this was written (2026-12); offer it once Google does.
+            var hsm = false
+            if algorithm == "ecdsa-sha2-nistp256" {
+                guard let pi = Prompts.choose(
+                    title: "Protection level",
+                    message: "Software: the key is kept by Cloud KMS in software. HSM: the key is made and used only inside Google's FIPS 140-2 Level 3 hardware security modules.",
+                    options: ["Software (about $0.06 a month)", "HSM (about $1–2.50 a month)"], confirm: "Create Key")
+                else { return nil }
+                hsm = pi == 1
+            }
 
             let info = try Prompts.waiting("Creating the key in Cloud KMS…", hsm ? "An HSM key can take a minute." : "") {
                 try agent.addKmsKey(name: name, credential: credential, project: project, location: location,
-                                    keyRing: ring, hsm: hsm)
+                                    keyRing: ring, hsm: hsm, algorithm: algorithm)
             }
             // The new key signs its settings, so SSHush will use it.
             approveSettings([info.id], reason: "finish setting up “\(info.name)”")

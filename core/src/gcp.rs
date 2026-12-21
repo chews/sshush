@@ -34,8 +34,17 @@ const KMS: &str = "https://cloudkms.googleapis.com/v1";
 const PROJECTS: &str = "https://cloudresourcemanager.googleapis.com/v1";
 const BILLING: &str = "https://cloudbilling.googleapis.com/v1";
 const SERVICES: &str = "https://serviceusage.googleapis.com/v1";
-/// The only algorithm SSHush makes: ecdsa-sha2-nistp256 in SSH terms.
-const ALGORITHM: &str = "EC_SIGN_P256_SHA256";
+
+/// The Cloud KMS algorithm for an SSH key type SSHush makes there:
+/// P-256 (works with OpenSSH today) or ML-DSA-65 (post-quantum,
+/// draft-sfluhrer-ssh-mldsa; few SSH implementations accept it yet).
+pub fn kms_algorithm(ssh_algorithm: &str) -> Result<&'static str, GcpError> {
+    match ssh_algorithm {
+        "ecdsa-sha2-nistp256" => Ok("EC_SIGN_P256_SHA256"),
+        "ssh-mldsa-65" => Ok("PQ_SIGN_ML_DSA_65"),
+        other => Err(GcpError::Other(format!("SSHush can't make {other} keys in Cloud KMS"))),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum GcpError {
@@ -517,8 +526,9 @@ pub fn key_id_for(name: &str) -> String {
     if slug.is_empty() { format!("sshush-{suffix}") } else { format!("sshush-{slug}-{suffix}") }
 }
 
-/// Make a P-256 signing key in `ring` (created if missing) and wait for its
-/// first version. Returns the version's resource name and its public point.
+/// Make a signing key of `ssh_algorithm` (see [`kms_algorithm`]) in `ring`
+/// (created if missing) and wait for its first version. Returns the
+/// version's resource name and its raw public key (see [`public_key`]).
 pub fn create_key(
     cred: &Credential,
     project: &str,
@@ -526,7 +536,9 @@ pub fn create_key(
     ring: &str,
     key_id: &str,
     hsm: bool,
+    ssh_algorithm: &str,
 ) -> Result<(String, Vec<u8>), GcpError> {
+    let algorithm = kms_algorithm(ssh_algorithm)?;
     for (what, id) in [("key ring", ring), ("key", key_id)] {
         if !valid_resource_id(id) {
             return Err(GcpError::Other(format!("{id:?} can't be a {what} name: use letters, digits, '_' or '-'")));
@@ -543,7 +555,7 @@ pub fn create_key(
         &format!("{rings}/{ring}/cryptoKeys?cryptoKeyId={key_id}"),
         json!({
             "purpose": "ASYMMETRIC_SIGN",
-            "versionTemplate": { "algorithm": ALGORITHM, "protectionLevel": if hsm { "HSM" } else { "SOFTWARE" } },
+            "versionTemplate": { "algorithm": algorithm, "protectionLevel": if hsm { "HSM" } else { "SOFTWARE" } },
             "labels": { "created-by": "sshush" },
         }),
     )?;
@@ -552,7 +564,7 @@ pub fn create_key(
     // An HSM key is generated asynchronously: its public key isn't there yet.
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        match public_key(cred, &version) {
+        match public_key(cred, &version, ssh_algorithm) {
             Ok(point) => return Ok((version, point)),
             Err(GcpError::Api(m)) if Instant::now() < deadline && m.contains("PENDING_GENERATION") => {
                 std::thread::sleep(Duration::from_secs(2))
@@ -562,31 +574,53 @@ pub fn create_key(
     }
 }
 
-/// The key version's public key as an uncompressed SEC1 point (65 bytes).
-pub fn public_key(cred: &Credential, version: &str) -> Result<Vec<u8>, GcpError> {
+/// The key version's public key, raw as [`crate::hardware::public_key_from_device`]
+/// takes it: an uncompressed SEC1 point (65 bytes) for P-256, the FIPS 204
+/// encoding for ML-DSA (Cloud KMS's NIST_PQC format). Fails unless the key
+/// is of `ssh_algorithm`.
+pub fn public_key(cred: &Credential, version: &str, ssh_algorithm: &str) -> Result<Vec<u8>, GcpError> {
     use p256::elliptic_curve::sec1::ToSec1Point;
     use p256::pkcs8::DecodePublicKey;
-    let body = get(cred, &format!("{KMS}/{version}/publicKey"))?;
-    if body["algorithm"].as_str() != Some(ALGORITHM) {
+    let algorithm = kms_algorithm(ssh_algorithm)?;
+    let pq = algorithm.starts_with("PQ_");
+    // PQC keys have no PEM form; Cloud KMS refuses them without a format.
+    let format = if pq { "?publicKeyFormat=NIST_PQC" } else { "" };
+    let body = get(cred, &format!("{KMS}/{version}/publicKey{format}"))?;
+    if body["algorithm"].as_str() != Some(algorithm) {
         return Err(GcpError::Other(format!(
-            "the key is {}; SSHush uses {ALGORITHM} keys",
+            "the key is {}, not {algorithm}",
             body["algorithm"].as_str().unwrap_or("of an unknown type")
         )));
     }
-    let pem = body["pem"].as_str().ok_or_else(|| GcpError::Api("no public key in Google's answer".into()))?;
+    let missing = || GcpError::Api("no public key in Google's answer".into());
+    if pq {
+        let data = body["publicKey"]["data"].as_str().ok_or_else(missing)?;
+        return BASE64_STANDARD.decode(data).map_err(|e| GcpError::Api(format!("unreadable public key: {e}")));
+    }
+    let pem = body["pem"].as_str().ok_or_else(missing)?;
     let pk = p256::PublicKey::from_public_key_pem(pem).map_err(|e| GcpError::Api(format!("unreadable public key: {e}")))?;
     Ok(pk.as_affine().to_sec1_point(false).as_bytes().to_vec())
 }
 
-/// Sign `data` (SHA-256 here, then in KMS). Returns raw `r ‖ s`.
-pub fn sign(cred: &Credential, version: &str, data: &[u8]) -> Result<Vec<u8>, GcpError> {
-    let digest = BASE64_STANDARD.encode(Sha256::digest(data));
-    let body = post(cred, &format!("{KMS}/{version}:asymmetricSign"), json!({ "digest": { "sha256": digest } }))?;
-    let der = body["signature"]
+/// Sign `data` with a key of `ssh_algorithm`. P-256: SHA-256 here, the
+/// digest in KMS; returns raw `r ‖ s`. ML-DSA: the whole message goes to KMS
+/// (pure ML-DSA, as SSH requires); returns the FIPS 204 signature.
+pub fn sign(cred: &Credential, version: &str, ssh_algorithm: &str, data: &[u8]) -> Result<Vec<u8>, GcpError> {
+    let pq = kms_algorithm(ssh_algorithm)?.starts_with("PQ_");
+    let body = if pq {
+        json!({ "data": BASE64_STANDARD.encode(data) })
+    } else {
+        json!({ "digest": { "sha256": BASE64_STANDARD.encode(Sha256::digest(data)) } })
+    };
+    let body = post(cred, &format!("{KMS}/{version}:asymmetricSign"), body)?;
+    let sig = body["signature"]
         .as_str()
         .and_then(|s| BASE64_STANDARD.decode(s).ok())
         .ok_or_else(|| GcpError::Api("no signature in Google's answer".into()))?;
-    crate::piv::der_to_raw(&der, 32).map_err(|e| GcpError::Api(e.to_string()))
+    if pq {
+        return Ok(sig);
+    }
+    crate::piv::der_to_raw(&sig, 32).map_err(|e| GcpError::Api(e.to_string()))
 }
 
 /// The [`HardwareKey`] of a new KMS key version. The credential is the sealed secret.
@@ -604,10 +638,7 @@ pub fn hardware_key(version: &str, hsm: bool) -> HardwareKey {
 /// [`crate::platform::Platform::hardware_sign`] for KMS keys.
 pub fn sign_request(req: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareError> {
     let secret = req.secret.ok_or_else(|| HardwareError::SecretRejected("no Google sign-in saved for this key".into()))?;
-    if req.algorithm != "ecdsa-sha2-nistp256" {
-        return Err(HardwareError::Failed(format!("can't sign {}", req.algorithm)));
-    }
-    Ok(sign(&Credential::parse(secret)?, &req.key.handle, req.data)?)
+    Ok(sign(&Credential::parse(secret)?, &req.key.handle, &req.algorithm, req.data)?)
 }
 
 #[cfg(test)]
@@ -685,6 +716,13 @@ mod tests {
         assert!(valid_resource_id(&id));
         assert!(key_id_for("✓").starts_with("sshush-"));
         assert!(!valid_resource_id("has space"));
+    }
+
+    #[test]
+    fn ssh_algorithms_map_to_kms_algorithms() {
+        assert_eq!(kms_algorithm("ecdsa-sha2-nistp256").unwrap(), "EC_SIGN_P256_SHA256");
+        assert_eq!(kms_algorithm("ssh-mldsa-65").unwrap(), "PQ_SIGN_ML_DSA_65");
+        assert!(kms_algorithm("ssh-ed25519").is_err());
     }
 
     #[test]

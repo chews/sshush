@@ -318,7 +318,7 @@ enum Prompts {
                                 target: choice, action: #selector(RadioChoice.picked(_:)))
         let hardware = NSButton(radioButtonWithTitle: "Hardware-bound P-256 (can never leave this Mac)",
                                 target: choice, action: #selector(RadioChoice.picked(_:)))
-        let cloud = NSButton(radioButtonWithTitle: "Google Cloud KMS P-256 (software or HSM, in your project)",
+        let cloud = NSButton(radioButtonWithTitle: "Google Cloud KMS: P-256 or ML-DSA-65 (software or HSM)",
                              target: choice, action: #selector(RadioChoice.picked(_:)))
         portable.state = .on
         let every = NSButton(checkboxWithTitle: "Ask for Touch ID on every signature", target: nil, action: nil)
